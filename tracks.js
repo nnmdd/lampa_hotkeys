@@ -1,8 +1,8 @@
-// tracks_ws.js — v2.4.0
+// tracks_ws.js — v2.4.1
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.4.0';
+    var PLUGIN_VERSION = '2.4.1';
 
     if (window.lampa_tracks_ws_loaded) return;
     window.lampa_tracks_ws_loaded = PLUGIN_VERSION;
@@ -329,6 +329,19 @@
         };
     }
 
+    function getWebosSubsOffset(video_subs, raw_subs) {
+        if (!video_subs || !video_subs.length) return 0;
+        var first = video_subs[0];
+        if (first) {
+            if (first.index === -1 || first.index === 'off' || first.id === 'off') return 1;
+            var noneLabel = (window.Lampa && Lampa.Lang) ? Lampa.Lang.translate('player_none') : '';
+            var firstLabel = String(first.label || '').trim().toLowerCase();
+            if (noneLabel && firstLabel === String(noneLabel).trim().toLowerCase()) return 1;
+            if (/^(выкл|откл|off|none|нет|без субтитров)/i.test(firstLabel)) return 1;
+        }
+        return video_subs.length !== raw_subs.length ? 1 : 0;
+    }
+
     function subscribeTracks(data) {
         var inited = false;
         var inited_parse = false;
@@ -460,7 +473,7 @@
                         elem.selected = Boolean(v && v !== 'disabled');
                         if (v) {
                             if (webos_replace.subs) {
-                                var wOffset = webos_replace.subs.length === parse_subs.length ? 0 : 1;
+                                var wOffset = getWebosSubsOffset(webos_replace.subs, raw_subs);
                                 var wSub = webos_replace.subs[elem.index + wOffset];
                                 if (wSub) wSub.mode = v;
                             }
@@ -529,7 +542,7 @@
                 return a.codec_type === 'subtitle';
             });
 
-            var offset = (video_subs.length > 0 && video_subs.length !== raw_subs.length) ? 1 : 0;
+            var offset = getWebosSubsOffset(video_subs, raw_subs);
             var nativeSubsOnly = Array.prototype.slice.call(video_subs, offset);
 
             var parse_subs = matchStreamsToPlayer(raw_subs, nativeSubsOnly, SUB_DROPPABLE, SUB_WEIGHTS);
@@ -817,24 +830,34 @@
         });
     }
 
-    Lampa.Player.listener.follow('start', function (data) {
-        if (data && data.torrent_hash) subscribeTracks(data);
-    });
+    function initPlugin() {
+        Lampa.Player.listener.follow('start', function (data) {
+            if (data && data.torrent_hash) subscribeTracks(data);
+        });
 
-    Lampa.Listener.follow('torrent_file', function (data) {
-        if (data.type === 'list_open') list_opened = true;
-        if (data.type === 'list_close') list_opened = false;
+        Lampa.Listener.follow('torrent_file', function (data) {
+            if (data.type === 'list_open') list_opened = true;
+            if (data.type === 'list_close') list_opened = false;
 
-        if (data.type === 'render' && data.items.length === 1 && list_opened) {
-            parseMetainfo(data);
-        }
-    });
+            if (data.type === 'render' && data.items.length === 1 && list_opened) {
+                parseMetainfo(data);
+            }
+        });
 
-    Lampa.Template.add('tracks_loading', "\n    <div class=\"tracks-loading\">\n        <span>#{loading}...</span>\n    </div>\n");
-    Lampa.Template.add('tracks_metainfo', "\n    <div class=\"tracks-metainfo\"></div>\n");
-    Lampa.Template.add('tracks_metainfo_block', "\n    <div class=\"tracks-metainfo__line\">\n        <div class=\"tracks-metainfo__label\"></div>\n        <div class=\"tracks-metainfo__info\"></div>\n    </div>\n");
-    Lampa.Template.add('tracks_css', "\n    <style>\n    .tracks-loading{margin-top:1em;display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-box-align:start;-webkit-align-items:flex-start;-moz-box-align:start;-ms-flex-align:start;align-items:flex-start}.tracks-loading:before{content:'';display:inline-block;width:1.3em;height:1.3em;background:url('./img/loader.svg') no-repeat 50% 50%;-webkit-background-size:contain;-moz-background-size:contain;-o-background-size:contain;background-size:contain;margin-right:.4em}.tracks-loading>span{font-size:1.1em;line-height:1.1}.tracks-metainfo{margin-top:1em}.tracks-metainfo__line+.tracks-metainfo__line{margin-top:2em}.tracks-metainfo__label{opacity:.5;font-weight:600}.tracks-metainfo__info{padding-top:1em;line-height:1.2}.tracks-metainfo__info>div{background-color:rgba(0,0,0,0.22);display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-border-radius:.3em;-moz-border-radius:.3em;border-radius:.3em;-webkit-flex-wrap:wrap;-ms-flex-wrap:wrap;flex-wrap:wrap}.tracks-metainfo__info>div.focus{background-color:rgba(255,255,255,0.06)}.tracks-metainfo__info>div>div{padding:1em;-webkit-flex-shrink:0;-ms-flex-negative:0;flex-shrink:0}.tracks-metainfo__info>div>div:not(:last-child){padding-right:1.5em}.tracks-metainfo__info>div+div{margin-top:1em}.tracks-metainfo__column--video,.tracks-metainfo__column--name{margin-right:auto}.tracks-metainfo__column--num{min-width:3em;padding-right:0}.tracks-metainfo__column--rate{min-width:7em;text-align:right}.tracks-metainfo__column--channels{min-width:5em;text-align:right}\n    </style>\n");
-    $('body').append(Lampa.Template.get('tracks_css', {}, true));
+        Lampa.Template.add('tracks_loading', "\n    <div class=\"tracks-loading\">\n        <span>#{loading}...</span>\n    </div>\n");
+        Lampa.Template.add('tracks_metainfo', "\n    <div class=\"tracks-metainfo\"></div>\n");
+        Lampa.Template.add('tracks_metainfo_block', "\n    <div class=\"tracks-metainfo__line\">\n        <div class=\"tracks-metainfo__label\"></div>\n        <div class=\"tracks-metainfo__info\"></div>\n    </div>\n");
+        Lampa.Template.add('tracks_css', "\n    <style>\n    .tracks-loading{margin-top:1em;display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-box-align:start;-webkit-align-items:flex-start;-moz-box-align:start;-ms-flex-align:start;align-items:flex-start}.tracks-loading:before{content:'';display:inline-block;width:1.3em;height:1.3em;background:url('./img/loader.svg') no-repeat 50% 50%;-webkit-background-size:contain;-moz-background-size:contain;-o-background-size:contain;background-size:contain;margin-right:.4em}.tracks-loading>span{font-size:1.1em;line-height:1.1}.tracks-metainfo{margin-top:1em}.tracks-metainfo__line+.tracks-metainfo__line{margin-top:2em}.tracks-metainfo__label{opacity:.5;font-weight:600}.tracks-metainfo__info{padding-top:1em;line-height:1.2}.tracks-metainfo__info>div{background-color:rgba(0,0,0,0.22);display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-border-radius:.3em;-moz-border-radius:.3em;border-radius:.3em;-webkit-flex-wrap:wrap;-ms-flex-wrap:wrap;flex-wrap:wrap}.tracks-metainfo__info>div.focus{background-color:rgba(255,255,255,0.06)}.tracks-metainfo__info>div>div{padding:1em;-webkit-flex-shrink:0;-ms-flex-negative:0;flex-shrink:0}.tracks-metainfo__info>div>div:not(:last-child){padding-right:1.5em}.tracks-metainfo__info>div+div{margin-top:1em}.tracks-metainfo__column--video,.tracks-metainfo__column--name{margin-right:auto}.tracks-metainfo__column--num{min-width:3em;padding-right:0}.tracks-metainfo__column--rate{min-width:7em;text-align:right}.tracks-metainfo__column--channels{min-width:5em;text-align:right}\n    </style>\n");
+        $('body').append(Lampa.Template.get('tracks_css', {}, true));
 
-    console.log('[Tracks WS] loaded v' + PLUGIN_VERSION);
+        console.log('[Tracks WS] loaded v' + PLUGIN_VERSION);
+    }
+
+    if (window.appready) {
+        initPlugin();
+    } else {
+        Lampa.Listener.follow('app', function (e) {
+            if (e.type === 'ready') initPlugin();
+        });
+    }
 })();

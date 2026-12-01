@@ -1,14 +1,26 @@
-// tracks_local.js — v2.4.0
+// tracks_local.js — v2.4.1
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.4.0';
+    var PLUGIN_VERSION = '2.4.1';
 
     if (window.lampa_tracks_local_loaded) return;
     window.lampa_tracks_local_loaded = PLUGIN_VERSION;
 
     var list_opened = false;
     var ffprobe_cache = {};
+
+    function log() {
+        var args = Array.prototype.slice.call(arguments);
+        args.unshift('[TracksLocal]');
+        console.log.apply(console, args);
+    }
+
+    function warn() {
+        var args = Array.prototype.slice.call(arguments);
+        args.unshift('[TracksLocal WARN]');
+        console.warn.apply(console, args);
+    }
 
     var LANG_MAP = {
         ru: 'rus', rus: 'rus',
@@ -265,64 +277,76 @@
     }
 
     function getTorrServerUrl() {
-        if (Lampa.Torserver && typeof Lampa.Torserver.ip === 'function') {
+        if (window.Lampa && Lampa.Torserver && typeof Lampa.Torserver.ip === 'function') {
             var ip = Lampa.Torserver.ip();
-            if (ip) return ip.replace(/\/+$/, '');
+            if (ip) {
+                if (!/^https?:\/\//i.test(ip)) ip = 'http://' + ip;
+                return ip.replace(/\/+$/, '');
+            }
         }
-        var url = Lampa.Storage.get('torrserver_url', '') || Lampa.Storage.field('torrserver_url') || '';
-        if (url) {
-            if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
-            return url.replace(/\/+$/, '');
+        if (window.Lampa && Lampa.Storage) {
+            var url = Lampa.Storage.get('torrserver_url', '') || Lampa.Storage.field('torrserver_url') || '';
+            if (url) {
+                if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
+                return url.replace(/\/+$/, '');
+            }
         }
         return '';
     }
 
-    function getTorrServerHeaders() {
-        var headers = {};
-        if (Lampa.Storage.field('torrserver_auth')) {
+    function getTorrServerAuthHeader() {
+        if (window.Lampa && Lampa.Storage && Lampa.Storage.field('torrserver_auth')) {
             var login = Lampa.Storage.get('torrserver_login', '');
             var pass = Lampa.Storage.field('torrserver_password') || Lampa.Storage.get('torrserver_password', '');
             if (login && pass && window.btoa) {
-                headers['Authorization'] = 'Basic ' + window.btoa(login + ':' + pass);
+                return 'Basic ' + window.btoa(login + ':' + pass);
             }
         }
-        return headers;
+        return '';
     }
 
     function resolveTorrentParams(params) {
-        var hash = params.torrent_hash || params.hash || '';
-        var id = params.id !== undefined ? params.id : (params.index !== undefined ? params.index : '');
         var streamUrl = params.url || params.path || '';
+        var hash = params.torrent_hash || params.hash || (params.torrent && params.torrent.hash) || '';
+        var id = '';
 
-        if ((!hash || id === '') && streamUrl) {
-            var matchQuery = streamUrl.match(/[?&]link=([a-fA-F0-9]{40}).*?[?&]index=(\d+)/i);
-            if (matchQuery) {
-                hash = hash || matchQuery[1];
-                if (id === '') id = matchQuery[2];
-            } else {
-                var matchPath = streamUrl.match(/\/stream\/[^?]*\?link=([a-fA-F0-9]{40})&index=(\d+)/i);
-                if (matchPath) {
-                    hash = hash || matchPath[1];
-                    if (id === '') id = matchPath[2];
-                }
-            }
+        if (params.id !== undefined && params.id !== null) id = params.id;
+        else if (params.index !== undefined && params.index !== null) id = params.index;
+        else if (params.torrent && params.torrent.index !== undefined) id = params.torrent.index;
+
+        if (streamUrl) {
+            var mLink = streamUrl.match(/[?&]link=([a-fA-F0-9]{40})/i);
+            if (mLink && !hash) hash = mLink[1];
+
+            var mIndex = streamUrl.match(/[?&]index=(\d+)/i);
+            if (mIndex && id === '') id = mIndex[1];
         }
 
-        var baseUrl = getTorrServerUrl();
-        if (!baseUrl && streamUrl && /^https?:\/\//i.test(streamUrl)) {
+        var baseUrl = '';
+        if (streamUrl && /^https?:\/\//i.test(streamUrl)) {
             var mHost = streamUrl.match(/^(https?:\/\/[^\/]+)/i);
             if (mHost) baseUrl = mHost[1];
         }
+        if (!baseUrl) {
+            baseUrl = getTorrServerUrl();
+        }
+
+        var numericId = parseInt(id, 10);
+        if (isNaN(numericId) || numericId < 0) numericId = 1;
 
         return {
             hash: hash,
-            id: id !== '' ? id : 1,
-            baseUrl: baseUrl
+            id: numericId,
+            baseUrl: baseUrl,
+            streamUrl: streamUrl
         };
     }
 
     function reguest(params, callback) {
-        if (!params) return function () {};
+        if (!params) {
+            warn('reguest called with empty params');
+            return function () {};
+        }
 
         if (params.ffprobe && Array.isArray(params.ffprobe) && params.ffprobe.length) {
             var timer = setTimeout(function () {
@@ -333,6 +357,7 @@
 
         var info = resolveTorrentParams(params);
         if (!info.hash || !info.baseUrl) {
+            warn('Cannot resolve TorrServer hash or baseUrl:', info);
             return function () {};
         }
 
@@ -345,27 +370,71 @@
         }
 
         var ffpUrl = info.baseUrl + '/ffp/' + info.hash + '/' + info.id;
+        log('Requesting TorrServer ffprobe:', ffpUrl);
 
-        var xhr = $.ajax({
-            url: ffpUrl,
-            type: 'GET',
-            dataType: 'json',
-            headers: getTorrServerHeaders(),
-            timeout: 15000,
-            success: function (json) {
+        var aborted = false;
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET', ffpUrl, true);
+        xhr.timeout = 15000;
+
+        var authHeader = getTorrServerAuthHeader();
+        if (authHeader) {
+            xhr.setRequestHeader('Authorization', authHeader);
+        }
+
+        xhr.onload = function () {
+            if (aborted) return;
+
+            if (xhr.status >= 200 && xhr.status < 300) {
+                var json = null;
+                try {
+                    json = JSON.parse(xhr.responseText);
+                } catch (e) {
+                    warn('Failed to parse /ffp/ JSON:', e);
+                }
+
                 if (json && Array.isArray(json.streams)) {
                     ffprobe_cache[cacheKey] = json;
                     callback(json);
+                } else {
+                    warn('Empty or invalid /ffp/ response from TorrServer:', json);
                 }
-            },
-            error: function (err) {
-                console.log('[Tracks] TorrServer /ffp/ error:', err && err.status);
+            } else {
+                warn('TorrServer /ffp/ HTTP status:', xhr.status, xhr.statusText, ffpUrl);
             }
-        });
+        };
+
+        xhr.ontimeout = function () {
+            if (!aborted) warn('TorrServer /ffp/ timed out:', ffpUrl);
+        };
+
+        xhr.onerror = function () {
+            if (!aborted) warn('TorrServer /ffp/ network error (status: ' + xhr.status + '):', ffpUrl);
+        };
+
+        try {
+            xhr.send();
+        } catch (e) {
+            warn('xhr.send() exception:', e);
+        }
 
         return function () {
-            if (xhr && xhr.abort) xhr.abort();
+            aborted = true;
+            try { xhr.abort(); } catch (e) {}
         };
+    }
+
+    function getWebosSubsOffset(video_subs, raw_subs) {
+        if (!video_subs || !video_subs.length) return 0;
+        var first = video_subs[0];
+        if (first) {
+            if (first.index === -1 || first.index === 'off' || first.id === 'off') return 1;
+            var noneLabel = (window.Lampa && Lampa.Lang) ? Lampa.Lang.translate('player_none') : '';
+            var firstLabel = String(first.label || '').trim().toLowerCase();
+            if (noneLabel && firstLabel === String(noneLabel).trim().toLowerCase()) return 1;
+            if (/^(выкл|откл|off|none|нет|без субтитров)/i.test(firstLabel)) return 1;
+        }
+        return video_subs.length !== raw_subs.length ? 1 : 0;
     }
 
     function subscribeTracks(data) {
@@ -499,7 +568,7 @@
                         elem.selected = Boolean(v && v !== 'disabled');
                         if (v) {
                             if (webos_replace.subs) {
-                                var wOffset = webos_replace.subs.length === parse_subs.length ? 0 : 1;
+                                var wOffset = getWebosSubsOffset(webos_replace.subs, raw_subs);
                                 var wSub = webos_replace.subs[elem.index + wOffset];
                                 if (wSub) wSub.mode = v;
                             }
@@ -568,7 +637,7 @@
                 return a.codec_type === 'subtitle';
             });
 
-            var offset = (video_subs.length > 0 && video_subs.length !== raw_subs.length) ? 1 : 0;
+            var offset = getWebosSubsOffset(video_subs, raw_subs);
             var nativeSubsOnly = Array.prototype.slice.call(video_subs, offset);
 
             var parse_subs = matchStreamsToPlayer(raw_subs, nativeSubsOnly, SUB_DROPPABLE, SUB_WEIGHTS);
@@ -856,26 +925,36 @@
         });
     }
 
-    Lampa.Player.listener.follow('start', function (data) {
-        if (data && (data.torrent_hash || (data.url && data.url.indexOf('/stream/') !== -1))) {
-            subscribeTracks(data);
-        }
-    });
+    function initPlugin() {
+        Lampa.Player.listener.follow('start', function (data) {
+            if (data && (data.torrent_hash || data.hash || (data.url && data.url.indexOf('/stream/') !== -1))) {
+                subscribeTracks(data);
+            }
+        });
 
-    Lampa.Listener.follow('torrent_file', function (data) {
-        if (data.type === 'list_open') list_opened = true;
-        if (data.type === 'list_close') list_opened = false;
+        Lampa.Listener.follow('torrent_file', function (data) {
+            if (data.type === 'list_open') list_opened = true;
+            if (data.type === 'list_close') list_opened = false;
 
-        if (data.type === 'render' && data.items.length === 1 && list_opened) {
-            parseMetainfo(data);
-        }
-    });
+            if (data.type === 'render' && data.items.length === 1 && list_opened) {
+                parseMetainfo(data);
+            }
+        });
 
-    Lampa.Template.add('tracks_loading', "\n    <div class=\"tracks-loading\">\n        <span>#{loading}...</span>\n    </div>\n");
-    Lampa.Template.add('tracks_metainfo', "\n    <div class=\"tracks-metainfo\"></div>\n");
-    Lampa.Template.add('tracks_metainfo_block', "\n    <div class=\"tracks-metainfo__line\">\n        <div class=\"tracks-metainfo__label\"></div>\n        <div class=\"tracks-metainfo__info\"></div>\n    </div>\n");
-    Lampa.Template.add('tracks_css', "\n    <style>\n    .tracks-loading{margin-top:1em;display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-box-align:start;-webkit-align-items:flex-start;-moz-box-align:start;-ms-flex-align:start;align-items:flex-start}.tracks-loading:before{content:'';display:inline-block;width:1.3em;height:1.3em;background:url('./img/loader.svg') no-repeat 50% 50%;-webkit-background-size:contain;-moz-background-size:contain;-o-background-size:contain;background-size:contain;margin-right:.4em}.tracks-loading>span{font-size:1.1em;line-height:1.1}.tracks-metainfo{margin-top:1em}.tracks-metainfo__line+.tracks-metainfo__line{margin-top:2em}.tracks-metainfo__label{opacity:.5;font-weight:600}.tracks-metainfo__info{padding-top:1em;line-height:1.2}.tracks-metainfo__info>div{background-color:rgba(0,0,0,0.22);display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-border-radius:.3em;-moz-border-radius:.3em;border-radius:.3em;-webkit-flex-wrap:wrap;-ms-flex-wrap:wrap;flex-wrap:wrap}.tracks-metainfo__info>div.focus{background-color:rgba(255,255,255,0.06)}.tracks-metainfo__info>div>div{padding:1em;-webkit-flex-shrink:0;-ms-flex-negative:0;flex-shrink:0}.tracks-metainfo__info>div>div:not(:last-child){padding-right:1.5em}.tracks-metainfo__info>div+div{margin-top:1em}.tracks-metainfo__column--video,.tracks-metainfo__column--name{margin-right:auto}.tracks-metainfo__column--num{min-width:3em;padding-right:0}.tracks-metainfo__column--rate{min-width:7em;text-align:right}.tracks-metainfo__column--channels{min-width:5em;text-align:right}\n    </style>\n");
-    $('body').append(Lampa.Template.get('tracks_css', {}, true));
+        Lampa.Template.add('tracks_loading', "\n    <div class=\"tracks-loading\">\n        <span>#{loading}...</span>\n    </div>\n");
+        Lampa.Template.add('tracks_metainfo', "\n    <div class=\"tracks-metainfo\"></div>\n");
+        Lampa.Template.add('tracks_metainfo_block', "\n    <div class=\"tracks-metainfo__line\">\n        <div class=\"tracks-metainfo__label\"></div>\n        <div class=\"tracks-metainfo__info\"></div>\n    </div>\n");
+        Lampa.Template.add('tracks_css', "\n    <style>\n    .tracks-loading{margin-top:1em;display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-box-align:start;-webkit-align-items:flex-start;-moz-box-align:start;-ms-flex-align:start;align-items:flex-start}.tracks-loading:before{content:'';display:inline-block;width:1.3em;height:1.3em;background:url('./img/loader.svg') no-repeat 50% 50%;-webkit-background-size:contain;-moz-background-size:contain;-o-background-size:contain;background-size:contain;margin-right:.4em}.tracks-loading>span{font-size:1.1em;line-height:1.1}.tracks-metainfo{margin-top:1em}.tracks-metainfo__line+.tracks-metainfo__line{margin-top:2em}.tracks-metainfo__label{opacity:.5;font-weight:600}.tracks-metainfo__info{padding-top:1em;line-height:1.2}.tracks-metainfo__info>div{background-color:rgba(0,0,0,0.22);display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-border-radius:.3em;-moz-border-radius:.3em;border-radius:.3em;-webkit-flex-wrap:wrap;-ms-flex-wrap:wrap;flex-wrap:wrap}.tracks-metainfo__info>div.focus{background-color:rgba(255,255,255,0.06)}.tracks-metainfo__info>div>div{padding:1em;-webkit-flex-shrink:0;-ms-flex-negative:0;flex-shrink:0}.tracks-metainfo__info>div>div:not(:last-child){padding-right:1.5em}.tracks-metainfo__info>div+div{margin-top:1em}.tracks-metainfo__column--video,.tracks-metainfo__column--name{margin-right:auto}.tracks-metainfo__column--num{min-width:3em;padding-right:0}.tracks-metainfo__column--rate{min-width:7em;text-align:right}.tracks-metainfo__column--channels{min-width:5em;text-align:right}\n    </style>\n");
+        $('body').append(Lampa.Template.get('tracks_css', {}, true));
 
-    console.log('[Tracks Local] loaded v' + PLUGIN_VERSION);
+        log('loaded v' + PLUGIN_VERSION);
+    }
+
+    if (window.appready) {
+        initPlugin();
+    } else {
+        Lampa.Listener.follow('app', function (e) {
+            if (e.type === 'ready') initPlugin();
+        });
+    }
 })();
