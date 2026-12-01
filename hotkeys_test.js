@@ -1,8 +1,8 @@
-// hotkeys_test.js — v2.2.0
+// hotkeys_test.js — v2.3.0
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.2.0';
+    var PLUGIN_VERSION = '2.3.0';
 
     if (window.lampa_hotkeys_loaded) return;
     window.lampa_hotkeys_loaded = PLUGIN_VERSION;
@@ -51,6 +51,63 @@
 
     var VIDEO_SIZES = ['default', 'cover', 'fill', 's115', 's130', 'v115', 'v130'];
     var VIDEO_SPEEDS = ['0.25', '0.50', '0.75', 'default', '1.25', '1.50', '1.75', '2'];
+
+    var isSessionActive = false;
+    var sessionSpeed = 'default';
+    var pendingSpeedRestore = false;
+    var speedRestoreTimer = null;
+
+    function isDefaultSpeed(val) {
+        var s = String(val || 'default');
+        return s === 'default' || s === '1' || s === '1.0' || s === '1.00';
+    }
+
+    function applySpeed(speedVal) {
+        var val = String(speedVal || 'default');
+        var isDef = isDefaultSpeed(val);
+        var rate = isDef ? 1.0 : parseFloat(val);
+        if (isNaN(rate) || rate <= 0) {
+            val = 'default';
+            isDef = true;
+            rate = 1.0;
+        }
+
+        Lampa.Storage.set('player_speed', val, true);
+
+        if (Lampa.PlayerVideo && Lampa.PlayerVideo.speed) {
+            Lampa.PlayerVideo.speed(val);
+        }
+
+        var vid = (Lampa.PlayerVideo && Lampa.PlayerVideo.video) ? Lampa.PlayerVideo.video() : null;
+        if (vid && Math.abs(vid.playbackRate - rate) > 0.01) {
+            try { vid.playbackRate = rate; } catch (e) {}
+        }
+
+        var badgeText = isDef ? '1x' : val + 'x';
+        updatePanelBadge('.player-panel__speed', badgeText, isDef);
+    }
+
+    function restoreSessionSpeedIfNeeded() {
+        if (isDefaultSpeed(sessionSpeed)) {
+            pendingSpeedRestore = false;
+            updatePanelBadge('.player-panel__speed', '1x', true);
+            return;
+        }
+
+        applySpeed(sessionSpeed);
+
+        if (speedRestoreTimer) clearTimeout(speedRestoreTimer);
+        speedRestoreTimer = setTimeout(function () {
+            speedRestoreTimer = null;
+            if (!isSessionActive || isDefaultSpeed(sessionSpeed)) return;
+            var rate = parseFloat(sessionSpeed);
+            var vid = (Lampa.PlayerVideo && Lampa.PlayerVideo.video) ? Lampa.PlayerVideo.video() : null;
+            if (vid && !isNaN(rate) && Math.abs(vid.playbackRate - rate) > 0.01) {
+                applySpeed(sessionSpeed);
+            }
+            pendingSpeedRestore = false;
+        }, 350);
+    }
 
     function showToast(text) {
         Lampa.Noty.show(text, { time: 1500, style: 'transparent' });
@@ -108,8 +165,11 @@
     function onPanelSpeedChange(e) {
         if (!e || !e.speed) return;
         var val = String(e.speed);
-        var badgeText = (val === 'default' || val === '1') ? '1x' : val + 'x';
-        updatePanelBadge('.player-panel__speed', badgeText, val === 'default' || val === '1');
+        sessionSpeed = isDefaultSpeed(val) ? 'default' : val;
+        pendingSpeedRestore = false;
+        var isDef = isDefaultSpeed(sessionSpeed);
+        var badgeText = isDef ? '1x' : sessionSpeed + 'x';
+        updatePanelBadge('.player-panel__speed', badgeText, isDef);
     }
 
     function cycleVideoSize() {
@@ -141,43 +201,34 @@
 
         var speeds = isLimitedPlayer ? ['default', '2'] : VIDEO_SPEEDS;
 
-        var current = String(Lampa.Storage.get('player_speed', 'default'));
+        var current = String(sessionSpeed || Lampa.Storage.get('player_speed', 'default'));
         var currentIndex = speeds.indexOf(current);
         if (currentIndex === -1) currentIndex = speeds.indexOf('default');
 
         var nextIndex = Math.max(0, Math.min(speeds.length - 1, currentIndex + step));
         var nextSpeed = speeds[nextIndex];
 
-        Lampa.Storage.set('player_speed', nextSpeed);
+        sessionSpeed = isDefaultSpeed(nextSpeed) ? 'default' : nextSpeed;
+        pendingSpeedRestore = false;
+        applySpeed(sessionSpeed);
 
-        if (Lampa.PlayerVideo && Lampa.PlayerVideo.speed) {
-            Lampa.PlayerVideo.speed(nextSpeed);
-        } else {
-            var vid = Lampa.PlayerVideo.video();
-            if (vid) {
-                vid.playbackRate = nextSpeed === 'default' ? 1.0 : parseFloat(nextSpeed);
-            }
-        }
-
-        var isDef = (nextSpeed === 'default' || nextSpeed === '1');
-        var badgeText = isDef ? '1x' : nextSpeed + 'x';
-        updatePanelBadge('.player-panel__speed', badgeText, isDef);
-
+        var isDef = isDefaultSpeed(sessionSpeed);
         var speedText = isDef
             ? Lampa.Lang.translate('player_speed_default_title')
-            : nextSpeed + 'x';
+            : sessionSpeed + 'x';
 
         showToast(Lampa.Lang.translate('player_video_speed') + ': ' + speedText);
     }
 
     function switchEpisode(direction) {
+        if (!isDefaultSpeed(sessionSpeed)) {
+            pendingSpeedRestore = true;
+        }
         if (direction > 0) {
             Lampa.PlayerPlaylist.next();
         } else {
             Lampa.PlayerPlaylist.prev();
         }
-        Lampa.Storage.set('player_speed', 'default', true);
-        updatePanelBadge('.player-panel__speed', '1x', true);
     }
 
     var ACTIONS = [
@@ -254,22 +305,65 @@
         }
     }
 
+    function onEpisodeStart() {
+        if (!isSessionActive) return;
+        if (!isDefaultSpeed(sessionSpeed)) {
+            pendingSpeedRestore = true;
+            updatePanelBadge('.player-panel__speed', sessionSpeed + 'x', false);
+        }
+    }
+
+    function onVideoCanPlay() {
+        if (!isSessionActive || !pendingSpeedRestore) return;
+        restoreSessionSpeedIfNeeded();
+    }
+
+    function onVideoPlay() {
+        if (!isSessionActive || isDefaultSpeed(sessionSpeed)) return;
+        var rate = parseFloat(sessionSpeed);
+        var vid = (Lampa.PlayerVideo && Lampa.PlayerVideo.video) ? Lampa.PlayerVideo.video() : null;
+        if (pendingSpeedRestore || (vid && !isNaN(rate) && Math.abs(vid.playbackRate - rate) > 0.01)) {
+            restoreSessionSpeedIfNeeded();
+        }
+    }
+
     function listenDestroy() {
+        isSessionActive = false;
+        sessionSpeed = 'default';
+        pendingSpeedRestore = false;
+        if (speedRestoreTimer) {
+            clearTimeout(speedRestoreTimer);
+            speedRestoreTimer = null;
+        }
+
         document.removeEventListener('keydown', listenHotkeys, true);
         if (Lampa.PlayerPanel && Lampa.PlayerPanel.listener) {
             Lampa.PlayerPanel.listener.remove('size', onPanelSizeChange);
             Lampa.PlayerPanel.listener.remove('speed', onPanelSpeedChange);
         }
+        if (Lampa.PlayerVideo && Lampa.PlayerVideo.listener) {
+            Lampa.PlayerVideo.listener.remove('canplay', onVideoCanPlay);
+            Lampa.PlayerVideo.listener.remove('play', onVideoPlay);
+        }
+        Lampa.Player.listener.remove('start', onEpisodeStart);
         Lampa.Player.listener.remove('destroy', listenDestroy);
         Lampa.Storage.set('player_speed', 'default', true);
     }
 
     function startHotkeys() {
-        Lampa.Storage.set('player_speed', 'default', true);
+        if (!isSessionActive) {
+            isSessionActive = true;
+            sessionSpeed = 'default';
+            pendingSpeedRestore = false;
+            Lampa.Storage.set('player_speed', 'default', true);
+            updatePanelBadge('.player-panel__speed', '1x', true);
+        } else if (!isDefaultSpeed(sessionSpeed)) {
+            pendingSpeedRestore = true;
+            updatePanelBadge('.player-panel__speed', sessionSpeed + 'x', false);
+        }
 
         var savedSize = Lampa.Storage.get('player_size', 'default');
         updatePanelBadge('.player-panel__size', String(savedSize).toUpperCase(), savedSize === 'default');
-        updatePanelBadge('.player-panel__speed', '1x', true);
 
         if (Lampa.PlayerPanel && Lampa.PlayerPanel.listener) {
             Lampa.PlayerPanel.listener.remove('size', onPanelSizeChange);
@@ -278,8 +372,17 @@
             Lampa.PlayerPanel.listener.follow('speed', onPanelSpeedChange);
         }
 
+        if (Lampa.PlayerVideo && Lampa.PlayerVideo.listener) {
+            Lampa.PlayerVideo.listener.remove('canplay', onVideoCanPlay);
+            Lampa.PlayerVideo.listener.follow('canplay', onVideoCanPlay);
+            Lampa.PlayerVideo.listener.remove('play', onVideoPlay);
+            Lampa.PlayerVideo.listener.follow('play', onVideoPlay);
+        }
+
         document.removeEventListener('keydown', listenHotkeys, true);
         document.addEventListener('keydown', listenHotkeys, true);
+        Lampa.Player.listener.remove('start', onEpisodeStart);
+        Lampa.Player.listener.follow('start', onEpisodeStart);
         Lampa.Player.listener.remove('destroy', listenDestroy);
         Lampa.Player.listener.follow('destroy', listenDestroy);
 
