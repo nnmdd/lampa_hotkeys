@@ -1,25 +1,44 @@
-// quality_memory.js — v1.0.0
+// quality_memory.js — v2.0.0
+// Сохраняет фильтр качества (4k / 1080p / 720p) в списке торрентов отдельно для каждого релиза
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '1.0.0';
+    var PLUGIN_VERSION = '2.0.0';
 
-    if (window.lampa_quality_memory_loaded) return;
-    window.lampa_quality_memory_loaded = PLUGIN_VERSION;
+    if (window.lampa_torrent_quality_memory_loaded) return;
+    window.lampa_torrent_quality_memory_loaded = PLUGIN_VERSION;
 
-    var STORAGE_KEY = 'release_video_quality_map';
+    var STORAGE_KEY = 'torrents_release_quality_map';
     var MAX_ENTRIES = 2000;
     var PRUNE_TO = 1500;
 
-    var currentReleaseKey = '';
-    var savedGlobalQuality = null;
-    var restoreGlobalTimer = null;
-    var appliedLevelForPlay = false;
-
     function log() {
         var args = Array.prototype.slice.call(arguments);
-        args.unshift('[QualityMemory]');
+        args.unshift('[TorrentQualityMemory]');
         console.log.apply(console, args);
+    }
+
+    function cloneObj(src) {
+        var out = {};
+        if (!src || typeof src !== 'object') return out;
+        for (var k in src) {
+            if (Object.prototype.hasOwnProperty.call(src, k)) {
+                out[k] = Array.isArray(src[k]) ? src[k].slice() : src[k];
+            }
+        }
+        return out;
+    }
+
+    function toUniqueArray(val) {
+        var arr = Array.isArray(val) ? val : (val ? [val] : []);
+        var out = [];
+        for (var i = 0; i < arr.length; i++) {
+            var item = arr[i];
+            if (item !== undefined && item !== null && item !== '' && out.indexOf(item) === -1) {
+                out.push(item);
+            }
+        }
+        return out;
     }
 
     function loadQualityMap() {
@@ -68,233 +87,106 @@
         }
     }
 
-    function getSavedQuality(key) {
-        if (!key) return '';
-        var map = loadQualityMap();
-        var entry = map[key];
-        if (!entry) return '';
-        if (typeof entry === 'string') return entry;
-        return entry.q ? String(entry.q) : '';
-    }
-
-    function setSavedQuality(key, qualityName) {
-        if (!key || !qualityName) return;
-        var map = loadQualityMap();
-        map[key] = {
-            q: String(qualityName),
-            t: Date.now()
-        };
-        saveQualityMap(map);
-        log('Saved quality', qualityName, 'for', key);
-    }
-
-    function getReleaseKey(data) {
-        var card = (data && data.card) ? data.card : null;
-        if (!card && window.Lampa && Lampa.Activity && typeof Lampa.Activity.active === 'function') {
-            var act = Lampa.Activity.active();
-            if (act && act.movie) card = act.movie;
+    function getReleaseCardId(comp, object) {
+        if (object && object.movie && object.movie.id) {
+            var type = (object.movie.number_of_seasons || object.movie.name || object.movie.first_air_date) ? 'tv' : 'movie';
+            return String(object.movie.id) + ':' + type;
         }
-
-        if (card && card.id) {
-            var type = (card.name || card.first_air_date) ? 'tv' : 'movie';
-            return type + '_' + String(card.id);
-        }
-
-        if (data && data.torrent_hash) {
-            return 'hash_' + String(data.torrent_hash);
-        }
-
-        var title = (data && (data.first_title || data.title)) ? String(data.first_title || data.title) : '';
-        if (title && window.Lampa && Lampa.Utils && typeof Lampa.Utils.hash === 'function') {
-            return 'title_' + String(Lampa.Utils.hash(title));
-        }
-
-        return '';
-    }
-
-    function extractQualityUrl(entry) {
-        if (typeof entry === 'string') return entry;
-        if (entry && typeof entry === 'object' && typeof entry.url === 'string') return entry.url;
-        return '';
-    }
-
-    function findMatchingQualityKey(qualityObj, savedQuality) {
-        if (!qualityObj || typeof qualityObj !== 'object' || Array.isArray(qualityObj)) return '';
-
-        var savedStr = String(savedQuality || '').trim();
-        if (!savedStr) return '';
-
-        // 1. Exact key match (e.g. "1080p Ultra", "2160p HDR", "720p")
-        if (Object.prototype.hasOwnProperty.call(qualityObj, savedStr)) {
-            return savedStr;
-        }
-
-        // 2. Case-insensitive match
-        var savedLower = savedStr.toLowerCase();
-        var keys = Object.keys(qualityObj);
-        var i;
-        for (i = 0; i < keys.length; i++) {
-            if (keys[i].toLowerCase() === savedLower) {
-                return keys[i];
+        if (comp && typeof comp.cardID === 'function') {
+            var cid = String(comp.cardID() || '');
+            if (cid && cid.indexOf('undefined:') !== 0 && cid.indexOf('null:') !== 0) {
+                return cid;
             }
         }
-
-        // 3. Numeric resolution match (e.g. "1080p" <-> "1080" <-> "1080p (FHD)")
-        var savedNum = parseInt(savedStr, 10);
-        if (!isNaN(savedNum) && savedNum > 0) {
-            for (i = 0; i < keys.length; i++) {
-                if (parseInt(keys[i], 10) === savedNum) {
-                    return keys[i];
-                }
-            }
+        var searchTitle = (object && (object.search || (object.movie && (object.movie.original_title || object.movie.title)))) || '';
+        if (searchTitle && window.Lampa && Lampa.Utils && typeof Lampa.Utils.hash === 'function') {
+            return 'search:' + String(Lampa.Utils.hash(String(searchTitle)));
         }
-
         return '';
     }
 
-    function restoreGlobalDefault() {
-        if (restoreGlobalTimer) {
-            clearTimeout(restoreGlobalTimer);
-            restoreGlobalTimer = null;
-        }
-        if (savedGlobalQuality !== null && window.Lampa && Lampa.Storage) {
-            Lampa.Storage.set('video_quality_default', savedGlobalQuality, true);
-            savedGlobalQuality = null;
-        }
-    }
+    function saveQualityForRelease(cid, qualityArr) {
+        if (!cid) return;
+        var map = loadQualityMap();
+        var clean = toUniqueArray(qualityArr);
 
-    function onPlayerCreate(e) {
-        restoreGlobalDefault();
-        appliedLevelForPlay = false;
-
-        var data = e && e.data ? e.data : null;
-        if (!data) {
-            currentReleaseKey = '';
+        if (clean.length) {
+            map[cid] = {
+                q: clean,
+                t: Date.now()
+            };
+        } else if (Object.prototype.hasOwnProperty.call(map, cid)) {
+            delete map[cid];
+        } else {
             return;
         }
 
-        currentReleaseKey = getReleaseKey(data);
-        if (!currentReleaseKey) return;
-
-        var savedQuality = getSavedQuality(currentReleaseKey);
-        if (!savedQuality) return;
-
-        if (data.quality && typeof data.quality === 'object' && !Array.isArray(data.quality)) {
-            var matchedKey = findMatchingQualityKey(data.quality, savedQuality);
-            if (matchedKey) {
-                var matchedUrl = extractQualityUrl(data.quality[matchedKey]);
-                if (matchedUrl) {
-                    data.url = matchedUrl;
-
-                    // Prevent Lampa's Player.play() from overwriting data.url with global video_quality_default
-                    if (window.Lampa && Lampa.Storage) {
-                        savedGlobalQuality = Lampa.Storage.get('video_quality_default', '1080');
-                        Lampa.Storage.set('video_quality_default', '__quality_memory_exact__', true);
-                        restoreGlobalTimer = setTimeout(restoreGlobalDefault, 50);
-                    }
-
-                    log('Applied saved quality', matchedKey, 'for', currentReleaseKey);
-                }
-            }
-        }
-    }
-
-    function onPlayerStart() {
-        restoreGlobalDefault();
-    }
-
-    function onPlayerLevels(e) {
-        if (appliedLevelForPlay || !currentReleaseKey) return;
-
-        var savedQuality = getSavedQuality(currentReleaseKey);
-        if (!savedQuality || savedQuality.toLowerCase() === 'auto') return;
-
-        var levels = Array.isArray(e) ? e : (e && Array.isArray(e.levels) ? e.levels : null);
-        if (!levels || !levels.length) return;
-
-        var savedLower = savedQuality.toLowerCase();
-        var savedNum = parseInt(savedQuality, 10);
-        var match = null;
-        var i;
-
-        for (i = 0; i < levels.length; i++) {
-            var lv = levels[i];
-            if (!lv) continue;
-            var label = String(lv.quality || lv.title || '').toLowerCase();
-            if (label === savedLower) {
-                match = lv;
-                break;
-            }
-        }
-
-        if (!match && !isNaN(savedNum) && savedNum > 0) {
-            for (i = 0; i < levels.length; i++) {
-                var lv2 = levels[i];
-                if (!lv2) continue;
-                if (parseInt(lv2.quality || lv2.title, 10) === savedNum) {
-                    match = lv2;
-                    break;
-                }
-            }
-        }
-
-        if (match && !match.selected) {
-            appliedLevelForPlay = true;
-            for (i = 0; i < levels.length; i++) {
-                if (levels[i]) {
-                    levels[i].selected = false;
-                    levels[i].enabled = false;
-                }
-            }
-            match.enabled = true;
-            match.selected = true;
-
-            if (window.Lampa && Lampa.PlayerPanel && Lampa.PlayerPanel.render) {
-                var qText = (Lampa.Utils && Lampa.Utils.qualityToText)
-                    ? Lampa.Utils.qualityToText(match.quality || match.title)
-                    : String(match.quality || match.title);
-                Lampa.PlayerPanel.render().find('.player-panel__quality').text(qText);
-            }
-            log('Applied saved HLS level', match.quality || match.title, 'for', currentReleaseKey);
-        }
-    }
-
-    function onPanelQualityChange(e) {
-        if (!e || !e.name) return;
-
-        if (!currentReleaseKey && window.Lampa && Lampa.Player && typeof Lampa.Player.playdata === 'function') {
-            currentReleaseKey = getReleaseKey(Lampa.Player.playdata());
-        }
-
-        if (currentReleaseKey) {
-            appliedLevelForPlay = true;
-            setSavedQuality(currentReleaseKey, e.name);
-        }
-    }
-
-    function onPlayerDestroy() {
-        restoreGlobalDefault();
-    }
-
-    function onPlayerClose() {
-        restoreGlobalDefault();
-        currentReleaseKey = '';
-        appliedLevelForPlay = false;
+        saveQualityMap(map);
+        log('Updated quality filter for', cid, '->', clean.length ? clean.join(', ') : 'any');
     }
 
     function initPlugin() {
-        Lampa.Player.listener.follow('create', onPlayerCreate);
-        Lampa.Player.listener.follow('start', onPlayerStart);
-        Lampa.Player.listener.follow('destroy', onPlayerDestroy);
-        Lampa.Player.listener.follow('close', onPlayerClose);
-
-        if (Lampa.PlayerPanel && Lampa.PlayerPanel.listener) {
-            Lampa.PlayerPanel.listener.follow('quality', onPanelQualityChange);
+        var origTorrents = Lampa.Component.get('torrents');
+        if (!origTorrents) {
+            log('torrents component not found');
+            return;
         }
 
-        if (Lampa.PlayerVideo && Lampa.PlayerVideo.listener) {
-            Lampa.PlayerVideo.listener.follow('levels', onPlayerLevels);
-        }
+        Lampa.Component.add('torrents', function (object) {
+            var comp = new origTorrents(object);
+            var origGetFilterData = comp.getFilterData;
+            var origSetFilterData = comp.setFilterData;
+
+            comp.getFilterData = function () {
+                var base = (typeof origGetFilterData === 'function')
+                    ? origGetFilterData.apply(comp, arguments)
+                    : {};
+                var data = cloneObj(base);
+                var cid = getReleaseCardId(comp, object);
+                var savedMap = loadQualityMap();
+
+                if (cid && Object.prototype.hasOwnProperty.call(savedMap, cid)) {
+                    var entry = savedMap[cid];
+                    data.quality = toUniqueArray(entry && entry.q !== undefined ? entry.q : entry);
+                } else {
+                    // Для нового релиза не подтягиваем качество из других релизов
+                    data.quality = [];
+                }
+
+                return data;
+            };
+
+            comp.setFilterData = function (filterData) {
+                var data = cloneObj(filterData);
+                var cid = getReleaseCardId(comp, object);
+                var quality = toUniqueArray(data.quality);
+                data.quality = quality;
+
+                saveQualityForRelease(cid, quality);
+
+                // Не даём качеству этого релиза перезаписать глобальный torrents_filter для остальных релизов
+                var prevGlobal = Lampa.Storage.get('torrents_filter', '{}');
+                var prevGlobalHasQuality = prevGlobal && typeof prevGlobal === 'object' && Object.prototype.hasOwnProperty.call(prevGlobal, 'quality');
+                var prevGlobalQuality = prevGlobalHasQuality ? prevGlobal.quality : undefined;
+
+                if (typeof origSetFilterData === 'function') {
+                    origSetFilterData.call(comp, data);
+                }
+
+                var afterGlobal = Lampa.Storage.get('torrents_filter', '{}');
+                if (afterGlobal && typeof afterGlobal === 'object') {
+                    var cleanGlobal = cloneObj(afterGlobal);
+                    if (prevGlobalHasQuality) {
+                        cleanGlobal.quality = prevGlobalQuality;
+                    } else {
+                        delete cleanGlobal.quality;
+                    }
+                    Lampa.Storage.set('torrents_filter', cleanGlobal, true);
+                }
+            };
+
+            return comp;
+        });
 
         log('loaded v' + PLUGIN_VERSION);
     }
