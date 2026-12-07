@@ -1,8 +1,8 @@
-// tracks_local.js — v2.5.1
+// tracks_local.js — v2.5.2
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.5.1';
+    var PLUGIN_VERSION = '2.5.2';
 
     if (window.lampa_tracks_local_loaded) return;
     window.lampa_tracks_local_loaded = PLUGIN_VERSION;
@@ -538,16 +538,13 @@
             var mLink = streamUrl.match(/[?&]link=([a-fA-F0-9]{40})/i);
             if (mLink && !hash) hash = mLink[1];
 
-            var mGst = streamUrl.match(/\/gst\/([a-fA-F0-9]{40})\//i);
-            if (mGst && !hash) hash = mGst[1];
-
             var mIndex = streamUrl.match(/[?&]index=(\d+)/i);
             if (mIndex && id === '') id = mIndex[1];
         }
 
         var baseUrl = '';
         if (streamUrl && /^https?:\/\//i.test(streamUrl)) {
-            var mSub = streamUrl.match(/^(https?:\/\/.+?)\/(?:stream|gst)\//i);
+            var mSub = streamUrl.match(/^(https?:\/\/.+?)\/stream\//i);
             if (mSub) {
                 baseUrl = mSub[1];
             } else {
@@ -567,61 +564,7 @@
             hash: hash,
             id: numericId,
             baseUrl: baseUrl,
-            streamUrl: streamUrl,
-            isTranscode: streamUrl.indexOf('/gst/') !== -1
-        };
-    }
-
-    function convertGstToFfprobe(json) {
-        if (!json || !Array.isArray(json.Tracks) || !json.Tracks.length) return null;
-
-        var streams = [];
-        for (var i = 0; i < json.Tracks.length; i++) {
-            var tr = json.Tracks[i] || {};
-            var type = String(tr.Type || '').toLowerCase();
-            if (type.indexOf('sub') === 0) type = 'subtitle';
-
-            var caps = String(tr.CapsName || tr.Codec || '').toLowerCase();
-            var codec = caps.replace(/^(video|audio|application|text)\/(?:x-)?/, '').split(',')[0].trim();
-            if (caps === 'audio/mpeg') {
-                codec = /mpegversion=\(int\)4/i.test(String(tr.Codec || '')) ? 'aac' : 'mp3';
-            } else if (/true-?hd/i.test(caps)) {
-                codec = 'truehd';
-            } else if (/e-?ac-?3|ec-?3/i.test(caps)) {
-                codec = 'eac3';
-            } else if (/ac-?3/i.test(caps)) {
-                codec = 'ac3';
-            } else if (/dts/i.test(caps)) {
-                codec = 'dts';
-            } else if (/h265|hevc/i.test(caps)) {
-                codec = 'hevc';
-            } else if (/h264|avc/i.test(caps)) {
-                codec = 'h264';
-            } else if (/subrip|utf8/i.test(caps)) {
-                codec = 'subrip';
-            } else if (/ssa|ass/i.test(caps)) {
-                codec = 'ass';
-            } else if (/pgs/i.test(caps)) {
-                codec = 'hdmv_pgs_subtitle';
-            }
-
-            streams.push({
-                index: i,
-                codec_type: type,
-                codec_name: codec,
-                width: tr.Width || 0,
-                height: tr.Height || 0,
-                channels: tr.Channels || 0,
-                tags: {
-                    language: tr.Language || '',
-                    title: tr.Title || ''
-                }
-            });
-        }
-
-        return {
-            streams: streams,
-            format: json.DurationNS > 0 ? { duration: json.DurationNS / 1e9 } : {}
+            streamUrl: streamUrl
         };
     }
 
@@ -630,9 +573,8 @@
         if (Array.isArray(raw) && raw.length) {
             return { streams: raw };
         }
-        if (typeof raw === 'object') {
-            if (Array.isArray(raw.streams) && raw.streams.length) return raw;
-            if (Array.isArray(raw.Tracks) && raw.Tracks.length) return convertGstToFfprobe(raw);
+        if (typeof raw === 'object' && Array.isArray(raw.streams) && raw.streams.length) {
+            return raw;
         }
         return null;
     }
@@ -765,42 +707,24 @@
         }
 
         var ffpUrl = info.baseUrl + '/ffp/' + encodeURIComponent(info.hash) + '/' + info.id;
-        var gstUrl = info.baseUrl + '/gst/' + encodeURIComponent(info.hash) + '/probe?index=' + info.id;
-        var urls = info.isTranscode ? [gstUrl, ffpUrl] : [ffpUrl, gstUrl];
+        log('Requesting TorrServer ffprobe:', ffpUrl);
 
         var aborted = false;
-        var currentAbort = null;
-        var idx = 0;
-
-        function tryNext() {
+        var currentAbort = fetchJson(ffpUrl, 60000, function (json) {
             if (aborted) return;
-            if (idx >= urls.length) {
-                warn('All TorrServer probe URLs failed for', cacheKey);
+            var normalized = normalizeFfprobePayload(json);
+            if (normalized) {
+                ffprobe_cache[cacheKey] = normalized;
+                callback(normalized);
+            } else {
+                warn('Empty/invalid /ffp/ payload from:', ffpUrl);
                 if (onError) onError();
-                return;
             }
-
-            var targetUrl = urls[idx++];
-            log('Requesting TorrServer probe:', targetUrl);
-
-            currentAbort = fetchJson(targetUrl, 60000, function (json) {
-                if (aborted) return;
-                var normalized = normalizeFfprobePayload(json);
-                if (normalized) {
-                    ffprobe_cache[cacheKey] = normalized;
-                    callback(normalized);
-                } else {
-                    warn('Empty/invalid probe payload from:', targetUrl);
-                    tryNext();
-                }
-            }, function (reason) {
-                if (aborted) return;
-                warn('Probe failed (' + reason + '):', targetUrl);
-                tryNext();
-            });
-        }
-
-        tryNext();
+        }, function (reason) {
+            if (aborted) return;
+            warn('TorrServer /ffp/ failed (' + reason + '):', ffpUrl);
+            if (onError) onError();
+        });
 
         return function () {
             aborted = true;
@@ -1460,7 +1384,7 @@
 
     function initPlugin() {
         Lampa.Player.listener.follow('start', function (data) {
-            if (data && (data.torrent_hash || data.hash || (data.url && (data.url.indexOf('/stream/') !== -1 || data.url.indexOf('/gst/') !== -1)))) {
+            if (data && (data.torrent_hash || data.hash || (data.url && data.url.indexOf('/stream/') !== -1))) {
                 subscribeTracks(data);
             }
         });
