@@ -1,9 +1,12 @@
-// sort_viewed.js — v2.1.0
+// sort_viewed.js — v2.2.0
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.1.0';
+    var PLUGIN_VERSION = '2.2.0';
     var STORAGE_KEY = 'torrents_viewed_on_top';
+    var TIMESTAMPS_KEY = 'torrents_viewed_timestamps';
+    var MAX_TIMESTAMPS = 2000;
+    var PRUNE_TO = 1500;
 
     function isViewedOnTopEnabled() {
         if (window.Lampa && Lampa.Storage) {
@@ -27,6 +30,77 @@
         try {
             window.localStorage.setItem(STORAGE_KEY, val);
         } catch (e) {}
+    }
+
+    function loadTimestamps() {
+        var map = null;
+        if (window.Lampa && Lampa.Storage) {
+            var stored = Lampa.Storage.get(TIMESTAMPS_KEY, {});
+            if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+                map = stored;
+            }
+        }
+        if (!map) {
+            try {
+                var raw = window.localStorage.getItem(TIMESTAMPS_KEY);
+                if (raw) {
+                    var parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                        map = parsed;
+                    }
+                }
+            } catch (e) {}
+        }
+        return map || {};
+    }
+
+    function saveTimestamps(map) {
+        var keys = Object.keys(map);
+        if (keys.length > MAX_TIMESTAMPS) {
+            keys.sort(function (a, b) {
+                return (map[b] || 0) - (map[a] || 0);
+            });
+            var trimmed = {};
+            for (var i = 0; i < PRUNE_TO && i < keys.length; i++) {
+                trimmed[keys[i]] = map[keys[i]];
+            }
+            map = trimmed;
+        }
+
+        if (window.Lampa && Lampa.Storage) {
+            Lampa.Storage.set(TIMESTAMPS_KEY, map, true);
+        } else {
+            try {
+                window.localStorage.setItem(TIMESTAMPS_KEY, JSON.stringify(map));
+            } catch (e) {}
+        }
+    }
+
+    function getItemHashes(item) {
+        var hashes = [];
+        if (!item) return hashes;
+
+        if (item.hash) {
+            hashes.push(String(item.hash));
+        }
+        var title = item.Title || item.title || '';
+        if (title && window.Lampa && Lampa.Utils && typeof Lampa.Utils.hash === 'function') {
+            var th = String(Lampa.Utils.hash(title));
+            if (hashes.indexOf(th) === -1) hashes.push(th);
+        }
+        return hashes;
+    }
+
+    function recordTorrentOpened(item) {
+        var hashes = getItemHashes(item);
+        if (!hashes.length) return;
+
+        var map = loadTimestamps();
+        var now = Date.now();
+        for (var i = 0; i < hashes.length; i++) {
+            map[hashes[i]] = now;
+        }
+        saveTimestamps(map);
     }
 
     function findInArray(arr, predicate) {
@@ -57,28 +131,52 @@
         var activeTorrentsComp = null;
         var lastParserData = null;
 
-        function buildViewedMap() {
+        function buildViewedIndexMap() {
             var viewedList = Lampa.Storage.cache('torrents_view', 5000, []);
             var map = {};
             if (Array.isArray(viewedList)) {
                 for (var i = 0; i < viewedList.length; i++) {
-                    map[viewedList[i]] = true;
+                    map[String(viewedList[i])] = i + 1;
                 }
             }
             return map;
         }
 
-        function checkItemViewed(item, viewedMap) {
-            if (!item) return false;
-            if (item.viewed) return true;
+        function getViewedInfo(item, viewedIndexMap, timestamps) {
+            if (!item) return null;
 
-            var title = item.Title || item.title || '';
-            var hash = item.hash || (title ? Lampa.Utils.hash(title) : '');
-            if (hash && viewedMap[hash]) {
-                item.viewed = true;
-                return true;
+            var hashes = getItemHashes(item);
+            var viewIdx = 0;
+            var ts = 0;
+
+            for (var i = 0; i < hashes.length; i++) {
+                var h = hashes[i];
+                if (viewedIndexMap[h] && viewedIndexMap[h] > viewIdx) {
+                    viewIdx = viewedIndexMap[h];
+                }
+                if (timestamps[h] && timestamps[h] > ts) {
+                    ts = Number(timestamps[h]) || 0;
+                }
             }
-            return false;
+
+            if (item.viewed || viewIdx > 0 || ts > 0) {
+                item.viewed = true;
+                return {
+                    item: item,
+                    ts: ts,
+                    viewIdx: viewIdx
+                };
+            }
+            return null;
+        }
+
+        // 0. Запоминаем время последнего открытия каждой раздачи
+        if (Lampa.Torrent && typeof Lampa.Torrent.start === 'function') {
+            var origTorrentStart = Lampa.Torrent.start;
+            Lampa.Torrent.start = function (element, movie) {
+                recordTorrentOpened(element);
+                return origTorrentStart.apply(this, arguments);
+            };
         }
 
         // 1. Перехватываем Lampa.Parser.get
@@ -124,34 +222,42 @@
                     var data = getResultsData();
                     if (!data || !data.Results.length) return;
 
-                    var viewedMap = buildViewedMap();
-                    var viewedItems = [];
+                    var viewedIndexMap = buildViewedIndexMap();
+                    var timestamps = loadTimestamps();
+                    var viewedEntries = [];
                     var otherItems = [];
 
                     for (var i = 0; i < data.Results.length; i++) {
                         var item = data.Results[i];
-                        if (checkItemViewed(item, viewedMap)) {
-                            viewedItems.push(item);
+                        var info = getViewedInfo(item, viewedIndexMap, timestamps);
+                        if (info) {
+                            info.origIdx = i;
+                            viewedEntries.push(info);
                         } else {
                             otherItems.push(item);
                         }
                     }
 
-                    if (!viewedItems.length) return;
+                    if (!viewedEntries.length) return;
+
+                    // Просмотренные сортируем по дате последнего открытия (самый свежий — первым),
+                    // для старых записей без timestamp используем порядок в torrents_view
+                    viewedEntries.sort(function (a, b) {
+                        if (b.ts !== a.ts) return b.ts - a.ts;
+                        if (b.viewIdx !== a.viewIdx) return b.viewIdx - a.viewIdx;
+                        return a.origIdx - b.origIdx;
+                    });
 
                     var currentSort = Lampa.Storage.get('torrents_sort', 'Seeders');
                     if (currentSort === 'viewed') {
-                        viewedItems.sort(function (a, b) {
-                            return (b.Seeders || 0) - (a.Seeders || 0);
-                        });
                         otherItems.sort(function (a, b) {
                             return (b.Seeders || 0) - (a.Seeders || 0);
                         });
                     }
 
                     var k = 0;
-                    for (var v = 0; v < viewedItems.length; v++) {
-                        data.Results[k++] = viewedItems[v];
+                    for (var v = 0; v < viewedEntries.length; v++) {
+                        data.Results[k++] = viewedEntries[v].item;
                     }
                     for (var o = 0; o < otherItems.length; o++) {
                         data.Results[k++] = otherItems[o];
