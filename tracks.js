@@ -1,20 +1,35 @@
-// tracks_ws.js — v2.4.1
+// tracks_ws.js — v2.5.0
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.4.1';
+    var PLUGIN_VERSION = '2.5.0';
 
     if (window.lampa_tracks_ws_loaded) return;
     window.lampa_tracks_ws_loaded = PLUGIN_VERSION;
 
     var connect_host = '{localhost}';
     var list_opened = false;
+    var metainfo_requested = false;
+    var first_render_item = null;
+    var active_metainfo_abort = null;
     var ffprobe_cache = {};
+
+    function log() {
+        var args = Array.prototype.slice.call(arguments);
+        args.unshift('[Tracks]');
+        console.log.apply(console, args);
+    }
+
+    function warn() {
+        var args = Array.prototype.slice.call(arguments);
+        args.unshift('[Tracks WARN]');
+        console.warn.apply(console, args);
+    }
 
     var LANG_MAP = {
         ru: 'rus', rus: 'rus',
         en: 'eng', eng: 'eng',
-        uk: 'ukr', ukr: 'ukr',
+        uk: 'ukr', ukr: 'ukr', ua: 'ukr',
         ja: 'jpn', jpn: 'jpn',
         de: 'deu', deu: 'deu', ger: 'deu',
         fr: 'fra', fra: 'fra', fre: 'fra',
@@ -53,7 +68,7 @@
     function normLang(lang) {
         if (!lang) return '';
         var clean = String(lang).toLowerCase().trim().split(/[-_]/)[0];
-        if (clean === 'und' || clean === 'unk' || clean === 'unknown' || clean === 'mul') return '';
+        if (clean === 'und' || clean === 'unk' || clean === 'unknown' || clean === 'mul' || clean === '(null)') return '';
         return LANG_MAP[clean] || clean;
     }
 
@@ -64,9 +79,9 @@
         if (c.indexOf('pcm_') === 0 || c === 'pcm') return 'pcm';
         if (c === 'e-ac-3' || c === 'ec-3') return 'eac3';
         if (c === 'ac-3') return 'ac3';
-        if (c === 'hdmv_pgs_subtitle' || c === 'pgssub') return 'pgs';
+        if (c === 'hdmv_pgs_subtitle' || c === 'pgssub' || c === 'pgs') return 'pgs';
         if (c === 'dvd_subtitle' || c === 'vobsub') return 'vobsub';
-        if (c === 'dvb_subtitle') return 'dvbsub';
+        if (c === 'dvb_subtitle' || c === 'dvbsub') return 'dvbsub';
         return c;
     }
 
@@ -76,8 +91,20 @@
     }
 
     function getTrackLang(track) {
+        if (!track) return '';
         var tags = track.tags || {};
-        return tags.language || tags.LANGUAGE || '';
+        var lang = tags.language || tags.LANGUAGE || track.language || '';
+        if (!lang) {
+            for (var key in tags) {
+                if (Object.prototype.hasOwnProperty.call(tags, key) && /^language[-_]/i.test(key) && tags[key]) {
+                    lang = tags[key];
+                    break;
+                }
+            }
+        }
+        lang = String(lang || '').trim();
+        if (/^(und|unk|unknown|\(null\))$/i.test(lang)) return '';
+        return lang;
     }
 
     function formatAudioCodec(track) {
@@ -94,6 +121,16 @@
         if (fam === 'ac3') return 'AC3';
         if (fam === 'pcm') return 'PCM';
         return track.codec_name ? String(track.codec_name).toUpperCase() : '';
+    }
+
+    function formatSubCodec(codecName) {
+        if (!codecName) return '';
+        return String(codecName).toUpperCase()
+            .replace('SUBRIP', 'SRT')
+            .replace('HDMV_PGS_SUBTITLE', 'PGS')
+            .replace('DVD_SUBTITLE', 'VobSub')
+            .replace('DVB_SUBTITLE', 'DVB')
+            .replace('MOV_TEXT', 'MOV TEXT');
     }
 
     function formatAudioChannels(track) {
@@ -125,12 +162,31 @@
         return parts.length ? '[' + parts.join(' ') + ']' : '';
     }
 
-    function getTrackLabel(track, fallbackPrefix, index, appendAudioTag) {
-        var tags = track.tags || {};
-        var title = tags.title || tags.TITLE || tags.handler_name || '';
-        if (/^(Sound|Video|Subtitle|Media|GPAC|ISO|Core Media).*Handler$/i.test(title)) {
+    function extractTagTitle(tags) {
+        if (!tags) return '';
+        var title = tags.title || tags.TITLE || tags.name || tags.NAME || '';
+        if (!title) {
+            for (var key in tags) {
+                if (Object.prototype.hasOwnProperty.call(tags, key) && /^title[-_]/i.test(key) && tags[key]) {
+                    title = tags[key];
+                    break;
+                }
+            }
+        }
+        if (!title) {
+            title = tags.handler_name || tags.HANDLER_NAME || '';
+        }
+        title = String(title || '').trim();
+        if (/^(Sound|Video|Subtitle|Audio|Media|GPAC|ISO|Core Media|Bento4|L-SMASH).*Handler$/i.test(title)) {
             title = '';
         }
+        return title;
+    }
+
+    function getTrackLabel(track, fallbackPrefix, index, appendAudioTag) {
+        var tags = (track && track.tags) ? track.tags : {};
+        var disp = (track && track.disposition) ? track.disposition : {};
+        var title = extractTagTitle(tags);
 
         if (appendAudioTag) {
             var techTag = getAudioTechTag(track);
@@ -140,11 +196,28 @@
             return techTag ? (title + ' ' + techTag) : title;
         }
 
-        if (!title) {
-            var codec = track.codec_name ? track.codec_name.toUpperCase() : '';
-            title = fallbackPrefix + ' ' + (index + 1) + (codec ? ' (' + codec + ')' : '');
+        var isForced = Boolean(disp.forced);
+        var isSdh = Boolean(disp.hearing_impaired);
+        var isComment = Boolean(disp.comment);
+
+        if (title) {
+            if (isForced && !/(forc|форс|надпис|sign)/i.test(title)) title += ' [Forced]';
+            if (isSdh && !/(sdh|\bcc\b|глух|слабосл)/i.test(title)) title += ' [SDH]';
+            if (isComment && !/(comm|комм)/i.test(title)) title += ' [Commentary]';
+            return title;
         }
-        return title;
+
+        var codec = formatSubCodec(track && track.codec_name);
+        if (isForced) {
+            title = 'Forced';
+        } else if (isSdh) {
+            title = 'SDH';
+        } else if (isComment) {
+            title = 'Commentary';
+        } else {
+            title = fallbackPrefix + ' ' + (index + 1);
+        }
+        return codec ? (title + ' (' + codec + ')') : title;
     }
 
     function matchStreamsToPlayer(streams, nativeTracks, droppableOrder, weightsMap) {
@@ -265,66 +338,388 @@
         return matched;
     }
 
-    function reguest(params, callback) {
-        if (!params) return function () {};
+    function getTorrServerUrl() {
+        if (window.Lampa && Lampa.Torserver) {
+            if (typeof Lampa.Torserver.url === 'function') {
+                var tsUrl = Lampa.Torserver.url();
+                if (tsUrl) return String(tsUrl).replace(/\/+$/, '');
+            }
+            if (typeof Lampa.Torserver.ip === 'function') {
+                var ip = Lampa.Torserver.ip();
+                if (ip) {
+                    if (!/^https?:\/\//i.test(ip)) ip = 'http://' + ip;
+                    return String(ip).replace(/\/+$/, '');
+                }
+            }
+        }
+        if (window.Lampa && Lampa.Storage) {
+            var useTwo = Lampa.Storage.field('torrserver_use_link') === 'two';
+            var one = Lampa.Storage.get('torrserver_url', '') || '';
+            var two = Lampa.Storage.get('torrserver_url_two', '') || '';
+            var url = useTwo ? (two || one) : (one || two);
+            if (url) {
+                if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
+                return String(url).replace(/\/+$/, '');
+            }
+        }
+        return '';
+    }
 
-        var ext = params.path ? params.path.split('.').pop().toLowerCase() : '';
-        if (params.ffprobe && Array.isArray(params.ffprobe) && params.ffprobe.length && ext !== 'mp4') {
-            var timer = setTimeout(function () {
-                callback({ streams: params.ffprobe });
-            }, 100);
-            return function () { clearTimeout(timer); };
+    function getTorrServerAuthHeader() {
+        if (window.Lampa && Lampa.Storage && Lampa.Storage.field('torrserver_auth')) {
+            var login = Lampa.Storage.get('torrserver_login', '');
+            var pass = (typeof Lampa.Storage.value === 'function')
+                ? Lampa.Storage.value('torrserver_password')
+                : (Lampa.Storage.field('torrserver_password') || Lampa.Storage.get('torrserver_password', ''));
+            if (login && pass !== undefined && pass !== null && pass !== '' && window.btoa) {
+                return 'Basic ' + window.btoa(login + ':' + pass);
+            }
+        }
+        return '';
+    }
+
+    function resolveTorrentParams(params) {
+        var streamUrl = String(params.url || params.path || '');
+        var hash = params.torrent_hash || params.hash || (params.torrent && params.torrent.hash) || '';
+        var id = '';
+
+        if (params.id !== undefined && params.id !== null) id = params.id;
+        else if (params.index !== undefined && params.index !== null) id = params.index;
+        else if (params.torrent && params.torrent.index !== undefined) id = params.torrent.index;
+
+        if (streamUrl) {
+            var mLink = streamUrl.match(/[?&]link=([a-fA-F0-9]{40})/i);
+            if (mLink && !hash) hash = mLink[1];
+
+            var mGst = streamUrl.match(/\/gst\/([a-fA-F0-9]{40})\//i);
+            if (mGst && !hash) hash = mGst[1];
+
+            var mIndex = streamUrl.match(/[?&]index=(\d+)/i);
+            if (mIndex && id === '') id = mIndex[1];
         }
 
-        if (!params.torrent_hash) return function () {};
+        var baseUrl = '';
+        if (streamUrl && /^https?:\/\//i.test(streamUrl)) {
+            var mSub = streamUrl.match(/^(https?:\/\/.+?)\/(?:stream|gst)\//i);
+            if (mSub) {
+                baseUrl = mSub[1];
+            } else {
+                var mHost = streamUrl.match(/^(https?:\/\/[^\/]+)/i);
+                if (mHost) baseUrl = mHost[1];
+            }
+        }
+        if (!baseUrl) {
+            baseUrl = getTorrServerUrl();
+        }
+        if (baseUrl) baseUrl = baseUrl.replace(/\/+$/, '');
 
-        var cacheKey = params.torrent_hash + '_' + params.id;
-        if (ffprobe_cache[cacheKey]) {
-            var cachedTimer = setTimeout(function () {
-                callback(ffprobe_cache[cacheKey]);
-            }, 50);
-            return function () { clearTimeout(cachedTimer); };
+        var numericId = parseInt(id, 10);
+        if (isNaN(numericId) || numericId < 0) numericId = 1;
+
+        return {
+            hash: hash,
+            id: numericId,
+            baseUrl: baseUrl,
+            streamUrl: streamUrl,
+            isTranscode: streamUrl.indexOf('/gst/') !== -1
+        };
+    }
+
+    function convertGstToFfprobe(json) {
+        if (!json || !Array.isArray(json.Tracks) || !json.Tracks.length) return null;
+
+        var streams = [];
+        for (var i = 0; i < json.Tracks.length; i++) {
+            var tr = json.Tracks[i] || {};
+            var type = String(tr.Type || '').toLowerCase();
+            if (type.indexOf('sub') === 0) type = 'subtitle';
+
+            var caps = String(tr.CapsName || tr.Codec || '').toLowerCase();
+            var codec = caps.replace(/^(video|audio|application|text)\/(?:x-)?/, '').split(',')[0].trim();
+            if (caps === 'audio/mpeg') {
+                codec = /mpegversion=\(int\)4/i.test(String(tr.Codec || '')) ? 'aac' : 'mp3';
+            } else if (/true-?hd/i.test(caps)) {
+                codec = 'truehd';
+            } else if (/e-?ac-?3|ec-?3/i.test(caps)) {
+                codec = 'eac3';
+            } else if (/ac-?3/i.test(caps)) {
+                codec = 'ac3';
+            } else if (/dts/i.test(caps)) {
+                codec = 'dts';
+            } else if (/h265|hevc/i.test(caps)) {
+                codec = 'hevc';
+            } else if (/h264|avc/i.test(caps)) {
+                codec = 'h264';
+            } else if (/subrip|utf8/i.test(caps)) {
+                codec = 'subrip';
+            } else if (/ssa|ass/i.test(caps)) {
+                codec = 'ass';
+            } else if (/pgs/i.test(caps)) {
+                codec = 'hdmv_pgs_subtitle';
+            }
+
+            streams.push({
+                index: i,
+                codec_type: type,
+                codec_name: codec,
+                width: tr.Width || 0,
+                height: tr.Height || 0,
+                channels: tr.Channels || 0,
+                tags: {
+                    language: tr.Language || '',
+                    title: tr.Title || ''
+                }
+            });
         }
 
-        if (connect_host === '{localhost}') connect_host = '185.204.0.61';
+        return {
+            streams: streams,
+            format: json.DurationNS > 0 ? { duration: json.DurationNS / 1e9 } : {}
+        };
+    }
 
-        var socket;
+    function normalizeFfprobePayload(raw) {
+        if (!raw) return null;
+        if (Array.isArray(raw) && raw.length) {
+            return { streams: raw };
+        }
+        if (typeof raw === 'object') {
+            if (Array.isArray(raw.streams) && raw.streams.length) return raw;
+            if (Array.isArray(raw.Tracks) && raw.Tracks.length) return convertGstToFfprobe(raw);
+        }
+        return null;
+    }
+
+    function fetchJson(url, timeoutMs, onSuccess, onFail) {
+        var done = false;
+        var aborted = false;
+        var net = null;
+        var xhr = null;
+
+        function finishOk(json) {
+            if (done || aborted) return;
+            done = true;
+            onSuccess(json);
+        }
+
+        function finishErr(reason) {
+            if (done || aborted) return;
+            done = true;
+            onFail(reason);
+        }
+
+        function parseRaw(resp) {
+            if (resp && typeof resp === 'object') return resp;
+            if (typeof resp === 'string' && resp.trim()) {
+                try {
+                    return JSON.parse(resp);
+                } catch (e) {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        if (window.Lampa && typeof Lampa.Reguest === 'function') {
+            try {
+                net = new Lampa.Reguest();
+                net.timeout(timeoutMs);
+                net.silent(url, function (resp) {
+                    var parsed = parseRaw(resp);
+                    if (parsed) finishOk(parsed);
+                    else finishErr('invalid_json');
+                }, function (err) {
+                    finishErr(err || 'reguest_error');
+                }, false, { dataType: 'text' });
+
+                return function () {
+                    aborted = true;
+                    if (net && typeof net.clear === 'function') {
+                        try { net.clear(); } catch (e) {}
+                    }
+                };
+            } catch (e) {
+                warn('Lampa.Reguest failed, falling back to XHR:', e);
+            }
+        }
+
+        xhr = new XMLHttpRequest();
+        xhr.open('GET', url, true);
+        xhr.timeout = timeoutMs;
+
+        var authHeader = getTorrServerAuthHeader();
+        if (authHeader) {
+            xhr.setRequestHeader('Authorization', authHeader);
+        }
+
+        xhr.onload = function () {
+            if (aborted) return;
+            if (xhr.status >= 200 && xhr.status < 300) {
+                var parsed = parseRaw(xhr.responseText);
+                if (parsed) finishOk(parsed);
+                else finishErr('invalid_json');
+            } else {
+                finishErr('http_' + xhr.status);
+            }
+        };
+
+        xhr.ontimeout = function () { finishErr('timeout'); };
+        xhr.onerror = function () { finishErr('network_' + xhr.status); };
+
         try {
-            socket = new WebSocket('ws://' + connect_host + ':8080/?' + params.torrent_hash + '&index=' + params.id);
+            xhr.send();
         } catch (e) {
+            finishErr('send_exception');
+        }
+
+        return function () {
+            aborted = true;
+            if (xhr && xhr.readyState !== 4) {
+                try { xhr.abort(); } catch (e) {}
+            }
+        };
+    }
+
+    function fetchWebSocketFallback(hash, id, onSuccess, onFail) {
+        if (window.location && window.location.protocol === 'https:') {
+            onFail('https_mixed_content');
             return function () {};
         }
 
+        var host = connect_host === '{localhost}' ? '185.204.0.61' : connect_host;
+        var socket;
+        try {
+            socket = new WebSocket('ws://' + host + ':8080/?' + hash + '&index=' + id);
+        } catch (e) {
+            onFail('ws_ctor_error');
+            return function () {};
+        }
+
+        var done = false;
         var timeoutId = setTimeout(function () {
-            if (socket && (socket.readyState === 0 || socket.readyState === 1)) {
-                socket.close();
+            if (!done) {
+                done = true;
+                try { socket.close(); } catch (e) {}
+                onFail('ws_timeout');
             }
         }, 12000);
 
         socket.addEventListener('message', function (event) {
+            if (done) return;
+            done = true;
             clearTimeout(timeoutId);
-            socket.close();
-            var json = {};
-
+            try { socket.close(); } catch (e) {}
+            var json = null;
             try {
                 json = JSON.parse(event.data);
             } catch (e) {}
-
-            if (json && Array.isArray(json.streams)) {
-                ffprobe_cache[cacheKey] = json;
-                callback(json);
-            }
+            var normalized = normalizeFfprobePayload(json);
+            if (normalized) onSuccess(normalized);
+            else onFail('ws_empty');
         });
 
         socket.addEventListener('error', function () {
+            if (done) return;
+            done = true;
             clearTimeout(timeoutId);
-            try { socket.close(); } catch (e) {}
+            onFail('ws_error');
         });
 
         return function () {
+            done = true;
             clearTimeout(timeoutId);
             if (socket && (socket.readyState === 0 || socket.readyState === 1)) {
-                socket.close();
+                try { socket.close(); } catch (e) {}
+            }
+        };
+    }
+
+    function reguest(params, callback, onError, options) {
+        options = options || {};
+        if (!params) {
+            if (onError) onError();
+            return function () {};
+        }
+
+        if (!options.forceServer && params.ffprobe) {
+            var preloaded = normalizeFfprobePayload(params.ffprobe);
+            if (preloaded) {
+                var timer = setTimeout(function () {
+                    callback({
+                        streams: preloaded.streams,
+                        format: preloaded.format,
+                        _fromParamsFfprobe: true
+                    });
+                }, 40);
+                return function () { clearTimeout(timer); };
+            }
+        }
+
+        var info = resolveTorrentParams(params);
+        if (!info.hash) {
+            if (onError) onError();
+            return function () {};
+        }
+
+        var cacheKey = info.hash + '_' + info.id;
+        if (!options.forceServer && ffprobe_cache[cacheKey]) {
+            var cachedTimer = setTimeout(function () {
+                callback(ffprobe_cache[cacheKey]);
+            }, 30);
+            return function () { clearTimeout(cachedTimer); };
+        }
+
+        var urls = [];
+        if (info.baseUrl) {
+            var ffpUrl = info.baseUrl + '/ffp/' + encodeURIComponent(info.hash) + '/' + info.id;
+            var gstUrl = info.baseUrl + '/gst/' + encodeURIComponent(info.hash) + '/probe?index=' + info.id;
+            urls = info.isTranscode ? [gstUrl, ffpUrl] : [ffpUrl, gstUrl];
+        }
+
+        var aborted = false;
+        var currentAbort = null;
+        var idx = 0;
+
+        function tryNext() {
+            if (aborted) return;
+
+            if (idx < urls.length) {
+                var targetUrl = urls[idx++];
+                log('Requesting TorrServer probe:', targetUrl);
+
+                currentAbort = fetchJson(targetUrl, 60000, function (json) {
+                    if (aborted) return;
+                    var normalized = normalizeFfprobePayload(json);
+                    if (normalized) {
+                        ffprobe_cache[cacheKey] = normalized;
+                        callback(normalized);
+                    } else {
+                        tryNext();
+                    }
+                }, function () {
+                    if (aborted) return;
+                    tryNext();
+                });
+                return;
+            }
+
+            // Fallback to WebSocket server if TorrServer endpoints failed
+            currentAbort = fetchWebSocketFallback(info.hash, info.id, function (normalized) {
+                if (aborted) return;
+                ffprobe_cache[cacheKey] = normalized;
+                callback(normalized);
+            }, function () {
+                if (aborted) return;
+                if (onError) onError();
+            });
+        }
+
+        tryNext();
+
+        return function () {
+            aborted = true;
+            if (currentAbort) {
+                try { currentAbort(); } catch (e) {}
             }
         };
     }
@@ -335,11 +730,24 @@
         if (first) {
             if (first.index === -1 || first.index === 'off' || first.id === 'off') return 1;
             var noneLabel = (window.Lampa && Lampa.Lang) ? Lampa.Lang.translate('player_none') : '';
-            var firstLabel = String(first.label || '').trim().toLowerCase();
+            var disLabel = (window.Lampa && Lampa.Lang) ? Lampa.Lang.translate('player_disabled') : '';
+            var firstLabel = String(first.label || first.title || '').trim().toLowerCase();
             if (noneLabel && firstLabel === String(noneLabel).trim().toLowerCase()) return 1;
-            if (/^(выкл|откл|off|none|нет|без субтитров)/i.test(firstLabel)) return 1;
+            if (disLabel && firstLabel === String(disLabel).trim().toLowerCase()) return 1;
+            if (/^(выкл|откл|off|none|disabled|нет|без субтитров)/i.test(firstLabel)) return 1;
         }
-        return video_subs.length !== raw_subs.length ? 1 : 0;
+        return (raw_subs && video_subs.length !== raw_subs.length) ? 1 : 0;
+    }
+
+    function hasRealWebosSubs(subs) {
+        if (!subs || !subs.length) return false;
+        for (var i = 0; i < subs.length; i++) {
+            var s = subs[i];
+            if (s && s.index !== -1 && s.index !== 'off' && s.id !== 'off') {
+                return true;
+            }
+        }
+        return false;
     }
 
     function subscribeTracks(data) {
@@ -349,29 +757,80 @@
         var abortRequest = null;
         var retryTimer = null;
         var retryCount = 0;
+        var serverProbeTried = false;
+        var hasExternalSubs = false;
 
-        function log() {
-            var args = ['[Tracks WS]'];
-            for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
-            console.log.apply(console, args);
+        function getVideo() {
+            return (window.Lampa && Lampa.PlayerVideo && typeof Lampa.PlayerVideo.video === 'function')
+                ? Lampa.PlayerVideo.video()
+                : null;
         }
 
         function getTracks() {
-            var video = Lampa.PlayerVideo.video();
+            var video = getVideo();
             return (video && video.audioTracks) ? video.audioTracks : [];
         }
 
         function getSubs() {
-            var video = Lampa.PlayerVideo.video();
+            var video = getVideo();
             return (video && video.textTracks) ? video.textTracks : [];
         }
 
-        log('start ws v' + PLUGIN_VERSION);
+        function getWebosTracks() {
+            if (webos_replace.tracks && webos_replace.tracks.length > 0) return webos_replace.tracks;
+            var video = getVideo();
+            if (video && video.webos_tracks && video.webos_tracks.length > 0) {
+                webos_replace.tracks = video.webos_tracks;
+                return webos_replace.tracks;
+            }
+            return null;
+        }
+
+        function getWebosSubs() {
+            if (hasRealWebosSubs(webos_replace.subs)) return webos_replace.subs;
+            var video = getVideo();
+            if (video && hasRealWebosSubs(video.webos_subs)) {
+                webos_replace.subs = video.webos_subs;
+                return webos_replace.subs;
+            }
+            return webos_replace.subs || null;
+        }
+
+        function isExternalCustomSubs(subsList) {
+            if (!subsList || !subsList.length) return false;
+            var video = getVideo();
+            if (video && video.customSubs && video.customSubs.length && subsList === video.customSubs) {
+                return true;
+            }
+            for (var i = 0; i < subsList.length; i++) {
+                var s = subsList[i];
+                if (s && (typeof s.url === 'string' && s.url.length > 0 || s.ready === true)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function maybeUpgradeProbeForSubs(raw_subs, playerSubsCount) {
+            if (raw_subs.length === 0 && playerSubsCount > 0 && inited_parse && inited_parse._fromParamsFfprobe && !serverProbeTried) {
+                serverProbeTried = true;
+                log('params.ffprobe has 0 subs while player has ' + playerSubsCount + ', probing TorrServer directly');
+                abortRequest = reguest(data, function (result) {
+                    if (!inited || !result || !Array.isArray(result.streams)) return;
+                    inited_parse = result;
+                    applyAll();
+                }, function () {}, { forceServer: true });
+            }
+        }
+
+        log('start v' + PLUGIN_VERSION);
 
         function setTracks() {
             if (!inited_parse || !Array.isArray(inited_parse.streams)) return;
-            if (webos_replace.tracks && webos_replace.tracks.length > 0) {
-                setWebosTracks(webos_replace.tracks);
+
+            var wt = getWebosTracks();
+            if (wt && wt.length > 0) {
+                setWebosTracks(wt);
                 return;
             }
 
@@ -395,31 +854,37 @@
 
                 var elem = {
                     index: idx,
-                    language: getTrackLang(track),
+                    language: getTrackLang(track) || (orig && orig.language) || '',
                     label: getTrackLabel(track, 'Audio', idx, true),
                     ghost: video_tracks.length > 0 ? !orig : isUnsupportedAudio,
-                    selected: isSelected
+                    selected: isSelected,
+                    ignore_translate: true
                 };
 
                 Object.defineProperty(elem, 'enabled', {
                     set: function (v) {
                         elem.selected = Boolean(v);
                         if (v) {
-                            if (webos_replace.tracks && webos_replace.tracks[elem.index]) {
-                                webos_replace.tracks[elem.index].enabled = true;
+                            var wtNow = getWebosTracks();
+                            if (wtNow && wtNow[elem.index]) {
+                                wtNow[elem.index].enabled = true;
                             }
 
                             var aud = getTracks();
                             var trk = aud[elem.index];
 
                             for (var i = 0; i < aud.length; i++) {
-                                aud[i].enabled = false;
-                                aud[i].selected = false;
+                                try {
+                                    aud[i].enabled = false;
+                                    aud[i].selected = false;
+                                } catch (e) {}
                             }
 
                             if (trk) {
-                                trk.enabled = true;
-                                trk.selected = true;
+                                try {
+                                    trk.enabled = true;
+                                    trk.selected = true;
+                                } catch (e) {}
                             }
                         }
                     },
@@ -439,9 +904,18 @@
         }
 
         function setSubs() {
+            if (hasExternalSubs) return;
             if (!inited_parse || !Array.isArray(inited_parse.streams)) return;
-            if (webos_replace.subs && webos_replace.subs.length > 1) {
-                setWebosSubs(webos_replace.subs);
+
+            var ws = getWebosSubs();
+            if (hasRealWebosSubs(ws)) {
+                setWebosSubs(ws);
+                return;
+            }
+
+            var video = getVideo();
+            if (video && video.customSubs && video.customSubs.length) {
+                hasExternalSubs = true;
                 return;
             }
 
@@ -450,6 +924,8 @@
             var raw_subs = inited_parse.streams.filter(function (a) {
                 return a.codec_type === 'subtitle';
             });
+
+            maybeUpgradeProbeForSubs(raw_subs, video_subs.length);
 
             var parse_subs = matchStreamsToPlayer(raw_subs, video_subs, SUB_DROPPABLE, SUB_WEIGHTS);
 
@@ -462,7 +938,7 @@
 
                 var elem = {
                     index: idx,
-                    language: getTrackLang(track),
+                    language: getTrackLang(track) || (orig && orig.language) || '',
                     label: getTrackLabel(track, 'Subtitles', idx, false),
                     ghost: isGhost,
                     selected: isSelected
@@ -472,9 +948,10 @@
                     set: function (v) {
                         elem.selected = Boolean(v && v !== 'disabled');
                         if (v) {
-                            if (webos_replace.subs) {
-                                var wOffset = getWebosSubsOffset(webos_replace.subs, raw_subs);
-                                var wSub = webos_replace.subs[elem.index + wOffset];
+                            var wsNow = getWebosSubs();
+                            if (hasRealWebosSubs(wsNow)) {
+                                var wOffset = getWebosSubsOffset(wsNow, raw_subs);
+                                var wSub = wsNow[elem.index + wOffset];
                                 if (wSub) wSub.mode = v;
                             }
 
@@ -482,13 +959,17 @@
                             var sub = txt[elem.index];
 
                             for (var i = 0; i < txt.length; i++) {
-                                txt[i].mode = 'disabled';
-                                txt[i].selected = false;
+                                try {
+                                    txt[i].mode = 'disabled';
+                                    txt[i].selected = false;
+                                } catch (e) {}
                             }
 
                             if (sub) {
-                                sub.mode = 'showing';
-                                sub.selected = true;
+                                try {
+                                    sub.mode = (v === 'disabled') ? 'disabled' : 'showing';
+                                    sub.selected = (v !== 'disabled');
+                                } catch (e) {}
                             }
                         }
                     },
@@ -526,9 +1007,12 @@
 
             parse_tracks.forEach(function (track, i) {
                 if (video_tracks[i]) {
-                    video_tracks[i].language = getTrackLang(track);
+                    var lang = getTrackLang(track);
+                    if (lang) video_tracks[i].language = lang;
                     video_tracks[i].label = getTrackLabel(track, 'Audio', i, true);
                     video_tracks[i].ghost = false;
+                    video_tracks[i].ignore_translate = true;
+                    video_tracks[i].extra = null;
                 }
             });
 
@@ -536,6 +1020,7 @@
         }
 
         function setWebosSubs(video_subs) {
+            if (hasExternalSubs) return;
             if (!inited_parse || !Array.isArray(inited_parse.streams) || !video_subs) return;
 
             var raw_subs = inited_parse.streams.filter(function (a) {
@@ -545,9 +1030,11 @@
             var offset = getWebosSubsOffset(video_subs, raw_subs);
             var nativeSubsOnly = Array.prototype.slice.call(video_subs, offset);
 
+            maybeUpgradeProbeForSubs(raw_subs, nativeSubsOnly.length);
+
             var parse_subs = matchStreamsToPlayer(raw_subs, nativeSubsOnly, SUB_DROPPABLE, SUB_WEIGHTS);
 
-            log('webos subs:', video_subs.length, 'raw:', raw_subs.length, 'matched:', parse_subs.length);
+            log('webos subs:', video_subs.length, 'offset:', offset, 'raw:', raw_subs.length, 'matched:', parse_subs.length);
 
             for (var k = 0; k < video_subs.length; k++) {
                 video_subs[k].ghost = false;
@@ -555,8 +1042,9 @@
 
             parse_subs.forEach(function (track, a) {
                 var i = a + offset;
-                if (video_subs[i]) {
-                    video_subs[i].language = getTrackLang(track);
+                if (video_subs[i] && video_subs[i].index !== -1) {
+                    var lang = getTrackLang(track);
+                    if (lang) video_subs[i].language = lang;
                     video_subs[i].label = getTrackLabel(track, 'Subtitles', a, false);
                     video_subs[i].ghost = false;
                 }
@@ -565,31 +1053,42 @@
             Lampa.PlayerPanel.setSubs(video_subs);
         }
 
+        function applyAll() {
+            var wt = getWebosTracks();
+            if (wt && wt.length > 0) setWebosTracks(wt);
+            else setTracks();
+
+            if (!hasExternalSubs) {
+                var ws = getWebosSubs();
+                if (hasRealWebosSubs(ws)) setWebosSubs(ws);
+                else setSubs();
+            }
+        }
+
         function scheduleTrackSync() {
             if (retryTimer || !inited || retryCount >= 25) return;
             retryTimer = setTimeout(function () {
                 retryTimer = null;
-                if (!inited || !inited_parse || !Array.isArray(inited_parse.streams)) return;
                 retryCount++;
+                if (!inited || !inited_parse || !Array.isArray(inited_parse.streams)) return;
 
                 var expectedSubs = inited_parse.streams.filter(function (a) {
                     return a.codec_type === 'subtitle' && !isBitmapSubtitle(a.codec_name);
                 }).length;
 
-                var currentSubsCount = (webos_replace.subs && webos_replace.subs.length > 1)
-                    ? webos_replace.subs.length - 1
+                var ws = getWebosSubs();
+                var wt = getWebosTracks();
+
+                var currentSubsCount = hasRealWebosSubs(ws)
+                    ? Math.max(0, ws.length - getWebosSubsOffset(ws, []))
                     : getSubs().length;
-                var currentTracksCount = (webos_replace.tracks && webos_replace.tracks.length > 0)
-                    ? webos_replace.tracks.length
+                var currentTracksCount = (wt && wt.length > 0)
+                    ? wt.length
                     : getTracks().length;
 
-                if (webos_replace.tracks && webos_replace.tracks.length > 0) setWebosTracks(webos_replace.tracks);
-                else setTracks();
+                applyAll();
 
-                if (webos_replace.subs && webos_replace.subs.length > 1) setWebosSubs(webos_replace.subs);
-                else setSubs();
-
-                if (currentSubsCount < expectedSubs || currentTracksCount === 0) {
+                if ((!hasExternalSubs && currentSubsCount < expectedSubs) || currentTracksCount === 0) {
                     scheduleTrackSync();
                 }
             }, 700);
@@ -597,61 +1096,91 @@
 
         function onNativeTrackAdded() {
             if (!inited) return;
-            if (webos_replace.tracks && webos_replace.tracks.length > 0) setWebosTracks(webos_replace.tracks);
-            else setTracks();
-
-            if (webos_replace.subs && webos_replace.subs.length > 1) setWebosSubs(webos_replace.subs);
-            else setSubs();
+            applyAll();
         }
 
         function bindNativeTrackListeners() {
-            var video = Lampa.PlayerVideo.video();
-            if (!video) return;
             try {
-                if (video.textTracks && video.textTracks.addEventListener) {
-                    video.textTracks.removeEventListener('addtrack', onNativeTrackAdded);
-                    video.textTracks.addEventListener('addtrack', onNativeTrackAdded);
+                var video = getVideo();
+                if (!video) return;
+                if (video.textTracks && !video._tracksSubBound) {
+                    video._tracksSubBound = true;
+                    if (video.textTracks.addEventListener) {
+                        video.textTracks.addEventListener('addtrack', onNativeTrackAdded);
+                    }
                 }
-                if (video.audioTracks && video.audioTracks.addEventListener) {
-                    video.audioTracks.removeEventListener('addtrack', onNativeTrackAdded);
-                    video.audioTracks.addEventListener('addtrack', onNativeTrackAdded);
+                if (video.audioTracks && !video._tracksAudBound) {
+                    video._tracksAudBound = true;
+                    if (video.audioTracks.addEventListener) {
+                        video.audioTracks.addEventListener('addtrack', onNativeTrackAdded);
+                    }
                 }
             } catch (e) {}
         }
 
         function unbindNativeTrackListeners() {
-            var video = Lampa.PlayerVideo.video();
-            if (!video) return;
             try {
-                if (video.textTracks && video.textTracks.removeEventListener) {
-                    video.textTracks.removeEventListener('addtrack', onNativeTrackAdded);
+                var video = getVideo();
+                if (!video) return;
+                if (video.textTracks && video._tracksSubBound) {
+                    video._tracksSubBound = false;
+                    if (video.textTracks.removeEventListener) {
+                        video.textTracks.removeEventListener('addtrack', onNativeTrackAdded);
+                    }
                 }
-                if (video.audioTracks && video.audioTracks.removeEventListener) {
-                    video.audioTracks.removeEventListener('addtrack', onNativeTrackAdded);
+                if (video.audioTracks && video._tracksAudBound) {
+                    video._tracksAudBound = false;
+                    if (video.audioTracks.removeEventListener) {
+                        video.audioTracks.removeEventListener('addtrack', onNativeTrackAdded);
+                    }
                 }
             } catch (e) {}
         }
 
-        function listenTracks() { setTracks(); }
-        function listenSubs() { setSubs(); }
+        function listenTracks() {
+            var wt = getWebosTracks();
+            if (wt && wt.length > 0) {
+                if (inited_parse) setWebosTracks(wt);
+                return;
+            }
+            setTracks();
+        }
+
+        function listenSubs(e) {
+            if (isExternalCustomSubs(e && e.subs)) {
+                hasExternalSubs = true;
+                log('External/custom subs detected, preserving Lampa subs');
+                return;
+            }
+
+            var ws = getWebosSubs();
+            if (hasRealWebosSubs(ws)) {
+                // On WebOS, Video.loaded() sends raw video.textTracks via 'subs',
+                // overwriting PanelOption's labeled webos_subs. Restore webos_subs immediately!
+                if (inited_parse) {
+                    setWebosSubs(ws);
+                } else {
+                    Lampa.PlayerPanel.setSubs(ws);
+                }
+                return;
+            }
+
+            setSubs();
+        }
 
         function canPlay() {
             bindNativeTrackListeners();
-            if (webos_replace.tracks && webos_replace.tracks.length > 0) setWebosTracks(webos_replace.tracks);
-            else setTracks();
-
-            if (webos_replace.subs && webos_replace.subs.length > 1) setWebosSubs(webos_replace.subs);
-            else setSubs();
+            applyAll();
         }
 
         function listenWebosSubs(_data) {
             if (_data && Array.isArray(_data.subs) && _data.subs.length > 0) {
                 webos_replace.subs = _data.subs;
-                if (inited_parse) {
-                    if (_data.subs.length > 1) setWebosSubs(_data.subs);
+                if (inited_parse && !hasExternalSubs) {
+                    if (hasRealWebosSubs(_data.subs)) setWebosSubs(_data.subs);
                     else setSubs();
                 }
-                if (_data.subs.length <= 1) {
+                if (!hasRealWebosSubs(_data.subs)) {
                     scheduleTrackSync();
                 }
             }
@@ -666,24 +1195,14 @@
 
         function listenStart() {
             inited = true;
-            retryCount = 0;
             bindNativeTrackListeners();
 
             abortRequest = reguest(data, function (result) {
                 inited_parse = result;
 
                 if (inited) {
-                    if (webos_replace.subs && webos_replace.subs.length > 1) {
-                        setWebosSubs(webos_replace.subs);
-                    } else {
-                        setSubs();
-                    }
-
-                    if (webos_replace.tracks && webos_replace.tracks.length > 0) {
-                        setWebosTracks(webos_replace.tracks);
-                    } else {
-                        setTracks();
-                    }
+                    applyAll();
+                    scheduleTrackSync();
                 }
             });
         }
@@ -695,10 +1214,11 @@
                 retryTimer = null;
             }
             if (abortRequest) {
-                abortRequest();
+                try { abortRequest(); } catch (e) {}
                 abortRequest = null;
             }
             unbindNativeTrackListeners();
+
             Lampa.Player.listener.remove('destroy', listenDestroy);
             Lampa.PlayerVideo.listener.remove('tracks', listenTracks);
             Lampa.PlayerVideo.listener.remove('subs', listenSubs);
@@ -716,17 +1236,28 @@
         listenStart();
     }
 
-    function parseMetainfo(data) {
-        var loading = Lampa.Template.get('tracks_loading');
-        data.item.after(loading);
+    function parseMetainfo(element, anchorItem, isMultiFile) {
+        if (!element || !anchorItem) return;
 
-        reguest(data.element, function (result) {
+        var parent = anchorItem.parent();
+        if (parent && parent.find('.tracks-metainfo, .tracks-loading').length) return;
+
+        var loading = Lampa.Template.get('tracks_loading');
+        if (isMultiFile) {
+            loading.addClass('tracks-loading--compact');
+            anchorItem.before(loading);
+        } else {
+            anchorItem.after(loading);
+        }
+
+        active_metainfo_abort = reguest(element, function (result) {
             if (!list_opened || !result || !Array.isArray(result.streams)) {
                 loading.remove();
                 return;
             }
 
             var html = Lampa.Template.get('tracks_metainfo', {});
+            if (isMultiFile) html.addClass('tracks-metainfo--compact');
 
             var append = function (name, fields) {
                 if (fields.length) {
@@ -738,10 +1269,13 @@
                         )
                     );
                     fields.forEach(function (fieldData) {
-                        var item = $('<div class="tracks-metainfo__item tracks-metainfo__item--' + name + ' selector"></div>');
-                        item.on('hover:focus', function () {
-                            Lampa.Modal.scroll().update(item);
-                        });
+                        var itemClass = 'tracks-metainfo__item tracks-metainfo__item--' + name + (isMultiFile ? '' : ' selector');
+                        var item = $('<div class="' + itemClass + '"></div>');
+                        if (!isMultiFile) {
+                            item.on('hover:focus', function () {
+                                Lampa.Modal.scroll().update(item);
+                            });
+                        }
 
                         for (var key in fieldData) {
                             if (Object.prototype.hasOwnProperty.call(fieldData, key)) {
@@ -809,10 +1343,7 @@
                 line.lang = getTrackLang(a).toUpperCase();
                 line.name = getTrackLabel(a, 'Subtitles', i, false);
                 if (a.codec_name) {
-                    line.codec = a.codec_name.toUpperCase()
-                        .replace('SUBRIP', 'SRT')
-                        .replace('HDMV_PGS_SUBTITLE', 'HDMV PGS')
-                        .replace('MOV_TEXT', 'MOV TEXT');
+                    line.codec = formatSubCodec(a.codec_name);
                 }
                 if (Lampa.Arrays.getKeys(line).length) subs.push(line);
             });
@@ -820,37 +1351,76 @@
             append('video', video);
             append('audio', audio);
             append('subs', subs);
-            loading.remove();
 
             if (video.length || audio.length || subs.length) {
-                data.item.after(html);
+                if (loading.parent().length) {
+                    loading.replaceWith(html);
+                } else {
+                    loading.remove();
+                    if (isMultiFile) anchorItem.before(html);
+                    else anchorItem.after(html);
+                }
+            } else {
+                loading.remove();
             }
 
-            if (Lampa.Controller.enabled().name === 'modal') Lampa.Controller.toggle('modal');
+            if (!isMultiFile && Lampa.Controller.enabled().name === 'modal') {
+                Lampa.Controller.toggle('modal');
+            }
+        }, function () {
+            loading.remove();
         });
     }
 
     function initPlugin() {
         Lampa.Player.listener.follow('start', function (data) {
-            if (data && data.torrent_hash) subscribeTracks(data);
+            if (data && (data.torrent_hash || data.hash || (data.url && (data.url.indexOf('/stream/') !== -1 || data.url.indexOf('/gst/') !== -1)))) {
+                subscribeTracks(data);
+            }
         });
 
         Lampa.Listener.follow('torrent_file', function (data) {
-            if (data.type === 'list_open') list_opened = true;
-            if (data.type === 'list_close') list_opened = false;
+            if (data.type === 'list_open') {
+                list_opened = true;
+                metainfo_requested = false;
+                first_render_item = null;
+                if (active_metainfo_abort) {
+                    try { active_metainfo_abort(); } catch (e) {}
+                    active_metainfo_abort = null;
+                }
+            }
+            if (data.type === 'list_close') {
+                list_opened = false;
+                metainfo_requested = false;
+                first_render_item = null;
+                if (active_metainfo_abort) {
+                    try { active_metainfo_abort(); } catch (e) {}
+                    active_metainfo_abort = null;
+                }
+            }
 
-            if (data.type === 'render' && data.items.length === 1 && list_opened) {
-                parseMetainfo(data);
+            if (data.type === 'render' && list_opened && !metainfo_requested) {
+                if (!first_render_item) first_render_item = data.item;
+
+                var total = (data.items && data.items.length) ? data.items.length : 1;
+                var filePath = String((data.element && data.element.path) || '');
+                var isSample = total > 1 && /\bsample\b/i.test(filePath);
+                var isLast = data.items && data.items.length > 0 && data.element === data.items[data.items.length - 1];
+
+                if (!isSample || isLast) {
+                    metainfo_requested = true;
+                    parseMetainfo(data.element, first_render_item, total > 1);
+                }
             }
         });
 
         Lampa.Template.add('tracks_loading', "\n    <div class=\"tracks-loading\">\n        <span>#{loading}...</span>\n    </div>\n");
         Lampa.Template.add('tracks_metainfo', "\n    <div class=\"tracks-metainfo\"></div>\n");
         Lampa.Template.add('tracks_metainfo_block', "\n    <div class=\"tracks-metainfo__line\">\n        <div class=\"tracks-metainfo__label\"></div>\n        <div class=\"tracks-metainfo__info\"></div>\n    </div>\n");
-        Lampa.Template.add('tracks_css', "\n    <style>\n    .tracks-loading{margin-top:1em;display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-box-align:start;-webkit-align-items:flex-start;-moz-box-align:start;-ms-flex-align:start;align-items:flex-start}.tracks-loading:before{content:'';display:inline-block;width:1.3em;height:1.3em;background:url('./img/loader.svg') no-repeat 50% 50%;-webkit-background-size:contain;-moz-background-size:contain;-o-background-size:contain;background-size:contain;margin-right:.4em}.tracks-loading>span{font-size:1.1em;line-height:1.1}.tracks-metainfo{margin-top:1em}.tracks-metainfo__line+.tracks-metainfo__line{margin-top:2em}.tracks-metainfo__label{opacity:.5;font-weight:600}.tracks-metainfo__info{padding-top:1em;line-height:1.2}.tracks-metainfo__info>div{background-color:rgba(0,0,0,0.22);display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-border-radius:.3em;-moz-border-radius:.3em;border-radius:.3em;-webkit-flex-wrap:wrap;-ms-flex-wrap:wrap;flex-wrap:wrap}.tracks-metainfo__info>div.focus{background-color:rgba(255,255,255,0.06)}.tracks-metainfo__info>div>div{padding:1em;-webkit-flex-shrink:0;-ms-flex-negative:0;flex-shrink:0}.tracks-metainfo__info>div>div:not(:last-child){padding-right:1.5em}.tracks-metainfo__info>div+div{margin-top:1em}.tracks-metainfo__column--video,.tracks-metainfo__column--name{margin-right:auto}.tracks-metainfo__column--num{min-width:3em;padding-right:0}.tracks-metainfo__column--rate{min-width:7em;text-align:right}.tracks-metainfo__column--channels{min-width:5em;text-align:right}\n    </style>\n");
+        Lampa.Template.add('tracks_css', "\n    <style>\n    .tracks-loading{margin-top:1em;display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-box-align:start;-webkit-align-items:flex-start;-moz-box-align:start;-ms-flex-align:start;align-items:flex-start}.tracks-loading--compact{margin-top:0;margin-bottom:1em}.tracks-loading:before{content:'';display:inline-block;width:1.3em;height:1.3em;background:url('./img/loader.svg') no-repeat 50% 50%;-webkit-background-size:contain;-moz-background-size:contain;-o-background-size:contain;background-size:contain;margin-right:.4em}.tracks-loading>span{font-size:1.1em;line-height:1.1}.tracks-metainfo{margin-top:1em}.tracks-metainfo--compact{margin-top:0;margin-bottom:1.2em;font-size:.9em}.tracks-metainfo--compact .tracks-metainfo__line+.tracks-metainfo__line{margin-top:1em}.tracks-metainfo--compact .tracks-metainfo__info{padding-top:.5em}.tracks-metainfo--compact .tracks-metainfo__info>div>div{padding:.55em .8em}.tracks-metainfo--compact .tracks-metainfo__info>div+div{margin-top:.45em}.tracks-metainfo__line+.tracks-metainfo__line{margin-top:2em}.tracks-metainfo__label{opacity:.5;font-weight:600}.tracks-metainfo__info{padding-top:1em;line-height:1.2}.tracks-metainfo__info>div{background-color:rgba(0,0,0,0.22);display:-webkit-box;display:-webkit-flex;display:-moz-box;display:-ms-flexbox;display:flex;-webkit-border-radius:.3em;-moz-border-radius:.3em;border-radius:.3em;-webkit-flex-wrap:wrap;-ms-flex-wrap:wrap;flex-wrap:wrap}.tracks-metainfo__info>div.focus{background-color:rgba(255,255,255,0.06)}.tracks-metainfo__info>div>div{padding:1em;-webkit-flex-shrink:0;-ms-flex-negative:0;flex-shrink:0}.tracks-metainfo__info>div>div:not(:last-child){padding-right:1.5em}.tracks-metainfo__info>div+div{margin-top:1em}.tracks-metainfo__column--video,.tracks-metainfo__column--name{margin-right:auto}.tracks-metainfo__column--num{min-width:3em;padding-right:0}.tracks-metainfo__column--rate{min-width:7em;text-align:right}.tracks-metainfo__column--channels{min-width:5em;text-align:right}\n    </style>\n");
         $('body').append(Lampa.Template.get('tracks_css', {}, true));
 
-        console.log('[Tracks WS] loaded v' + PLUGIN_VERSION);
+        log('loaded v' + PLUGIN_VERSION);
     }
 
     if (window.appready) {
