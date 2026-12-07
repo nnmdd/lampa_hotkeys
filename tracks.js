@@ -1,8 +1,8 @@
-// tracks_ws.js — v2.5.0
+// tracks_ws.js — v2.5.1
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.5.0';
+    var PLUGIN_VERSION = '2.5.1';
 
     if (window.lampa_tracks_ws_loaded) return;
     window.lampa_tracks_ws_loaded = PLUGIN_VERSION;
@@ -65,6 +65,42 @@
         pgs: -12, vobsub: -12, dvbsub: -12, xsub: -12
     };
 
+    // LG webOS 5+ (Chromium >= 68) moves audio track with disposition.default=1 to index 0
+    function isWebosDefaultFirst() {
+        try {
+            var ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+            if (!/web0s|webos/i.test(ua)) return false;
+            var m = ua.match(/Chrome\/(\d+)/i);
+            return !!(m && parseInt(m[1], 10) >= 68);
+        } catch (e) {
+            return false;
+        }
+    }
+
+    var WEBOS_DEFAULT_FIRST = isWebosDefaultFirst();
+
+    function moveDefaultFirst(list) {
+        if (!list || list.length < 2) return list;
+
+        var idx = -1;
+        for (var i = 0; i < list.length; i++) {
+            var d = list[i] && list[i].disposition;
+            if (d && (d['default'] === true || Number(d['default']) === 1)) {
+                idx = i;
+                break;
+            }
+        }
+
+        if (idx > 0) {
+            var result = list.slice();
+            var def = result.splice(idx, 1)[0];
+            result.unshift(def);
+            return result;
+        }
+
+        return list;
+    }
+
     function normLang(lang) {
         if (!lang) return '';
         var clean = String(lang).toLowerCase().trim().split(/[-_]/)[0];
@@ -73,15 +109,34 @@
     }
 
     function getCodecFamily(codecName) {
-        var c = (codecName || '').toLowerCase();
+        var c = String(codecName || '').toLowerCase().trim();
+        if (!c) return '';
+        c = c.replace(/^(audio|video|application|text)\/(?:x-)?/, '')
+             .replace(/^[as]_/, '')
+             .split(';')[0]
+             .trim();
         if (c === 'dca' || c === 'dts' || c.indexOf('dts') === 0) return 'dts';
-        if (c === 'truehd' || c === 'mlp') return 'truehd';
-        if (c.indexOf('pcm_') === 0 || c === 'pcm') return 'pcm';
-        if (c === 'e-ac-3' || c === 'ec-3') return 'eac3';
-        if (c === 'ac-3') return 'ac3';
-        if (c === 'hdmv_pgs_subtitle' || c === 'pgssub' || c === 'pgs') return 'pgs';
-        if (c === 'dvd_subtitle' || c === 'vobsub') return 'vobsub';
+        if (c === 'truehd' || c === 'true-hd' || c === 'mlp' || c.indexOf('truehd') !== -1) return 'truehd';
+        if (c.indexOf('pcm') === 0 || c.indexOf('lpcm') === 0) return 'pcm';
+        if (c === 'eac3' || c === 'e-ac-3' || c === 'ec-3' || c === 'ec3' || c === 'ddp' || c === 'dd+' || c.indexOf('eac3') !== -1 || c.indexOf('dolby digital+') !== -1 || c.indexOf('dolby digital plus') !== -1) return 'eac3';
+        if (c === 'ac3' || c === 'ac-3' || c === 'dd' || c === 'dolby digital' || c === 'dolbydigital') return 'ac3';
+        if (c === 'aac' || c.indexOf('aac') !== -1 || c.indexOf('mp4a') === 0) return 'aac';
+        if (c === 'mp3' || c === 'mp3float' || c === 'mpeg/l3') return 'mp3';
+        if (c === 'mp2' || c === 'mpeg/l2') return 'mp2';
+        if (c.indexOf('flac') !== -1) return 'flac';
+        if (c.indexOf('opus') !== -1) return 'opus';
+        if (c.indexOf('vorbis') !== -1) return 'vorbis';
+        if (c.indexOf('alac') !== -1) return 'alac';
+        if (c.indexOf('wmapro') !== -1 || c.indexOf('wma_pro') !== -1) return 'wmapro';
+        if (c.indexOf('wmav') !== -1 || c === 'wma') return 'wmav2';
+        if (c === 'hdmv_pgs_subtitle' || c === 'pgssub' || c === 'pgs' || c.indexOf('pgs') !== -1) return 'pgs';
+        if (c === 'dvd_subtitle' || c === 'vobsub' || c.indexOf('vobsub') !== -1) return 'vobsub';
         if (c === 'dvb_subtitle' || c === 'dvbsub') return 'dvbsub';
+        if (c === 'xsub') return 'xsub';
+        if (c === 'subrip' || c === 'srt' || c === 'text/utf8') return 'subrip';
+        if (c === 'ass' || c === 'ssa' || c === 'text/ass' || c === 'text/ssa') return 'ass';
+        if (c === 'webvtt' || c === 'vtt') return 'webvtt';
+        if (c === 'mov_text' || c === 'tx3g') return 'mov_text';
         return c;
     }
 
@@ -220,24 +275,64 @@
         return codec ? (title + ' (' + codec + ')') : title;
     }
 
-    function matchStreamsToPlayer(streams, nativeTracks, droppableOrder, weightsMap) {
-        var N = streams ? streams.length : 0;
-        var M = nativeTracks ? nativeTracks.length : 0;
-
-        if (!N) return [];
-        if (!M || N <= M) return streams.slice();
-
-        var nativeLangs = [];
-        var i, j;
-        for (i = 0; i < M; i++) {
-            nativeLangs.push(normLang(nativeTracks[i] && nativeTracks[i].language));
+    function getNativeMeta(track) {
+        if (!track) return { lang: '', channels: 0, codec: '' };
+        if (!track._tracksOrigMeta) {
+            var rawCodec = track.codec || (track.extra && track.extra.fourCC) || '';
+            var rawCh = track.channels || (track.extra && track.extra.channels) || 0;
+            track._tracksOrigMeta = {
+                lang: normLang(track.language),
+                channels: parseInt(rawCh, 10) || 0,
+                codec: getCodecFamily(rawCodec)
+            };
         }
+        return track._tracksOrigMeta;
+    }
+
+    function scoreTrackPair(streamLang, streamCh, streamFam, nativeMeta) {
+        var score = 0;
+        if (nativeMeta.lang && streamLang) {
+            score += (nativeMeta.lang === streamLang) ? 15 : -12;
+        }
+        if (nativeMeta.channels > 0 && streamCh > 0) {
+            score += (nativeMeta.channels === streamCh) ? 10 : -8;
+        }
+        if (nativeMeta.codec && streamFam) {
+            if (nativeMeta.codec === streamFam) {
+                score += 12;
+            } else if ((nativeMeta.codec === 'ac3' && streamFam === 'eac3') ||
+                       (nativeMeta.codec === 'eac3' && streamFam === 'ac3')) {
+                score += 4;
+            } else {
+                score -= 8;
+            }
+        }
+        return score;
+    }
+
+    function matchStreamsOrdered(streams, nativeMetas, droppableOrder, weightsMap) {
+        var N = streams ? streams.length : 0;
+        var M = nativeMetas ? nativeMetas.length : 0;
+
+        if (!N) return { matched: [], metaScore: 0, totalScore: 0 };
+        if (!M) return { matched: streams.slice(), metaScore: 0, totalScore: 0 };
 
         var streamLangs = [];
+        var streamChs = [];
         var streamFams = [];
+        var i, j;
         for (j = 0; j < N; j++) {
             streamLangs.push(normLang(getTrackLang(streams[j])));
-            streamFams.push(getCodecFamily(streams[j].codec_name));
+            streamChs.push(parseInt(streams[j] && streams[j].channels, 10) || 0);
+            streamFams.push(getCodecFamily(streams[j] && streams[j].codec_name));
+        }
+
+        if (N <= M) {
+            var directMeta = 0;
+            for (i = 0; i < N; i++) {
+                directMeta += scoreTrackPair(streamLangs[i], streamChs[i], streamFams[i], nativeMetas[i]);
+            }
+            return { matched: streams.slice(), metaScore: directMeta, totalScore: directMeta };
         }
 
         var presentDroppable = [];
@@ -252,7 +347,8 @@
             var K = Math.min(presentDroppable.length, 8);
             var totalMasks = 1 << K;
             var bestCandidate = null;
-            var bestScore = -1e9;
+            var bestMetaScore = -1e9;
+            var bestTotalScore = -1e9;
 
             for (var mask = 1; mask < totalMasks; mask++) {
                 var dropMap = {};
@@ -266,28 +362,34 @@
 
                 var cand = [];
                 var candLangs = [];
+                var candChs = [];
+                var candFams = [];
                 for (j = 0; j < N; j++) {
                     if (!dropMap[streamFams[j]]) {
                         cand.push(streams[j]);
                         candLangs.push(streamLangs[j]);
+                        candChs.push(streamChs[j]);
+                        candFams.push(streamFams[j]);
                     }
                 }
 
                 if (cand.length === M) {
-                    var score = dropPriorityScore;
+                    var metaScore = 0;
                     for (i = 0; i < M; i++) {
-                        if (nativeLangs[i] && candLangs[i]) {
-                            score += (nativeLangs[i] === candLangs[i]) ? 15 : -8;
-                        }
+                        metaScore += scoreTrackPair(candLangs[i], candChs[i], candFams[i], nativeMetas[i]);
                     }
-                    if (score > bestScore) {
-                        bestScore = score;
+                    var totalScore = dropPriorityScore + metaScore;
+                    if (totalScore > bestTotalScore) {
+                        bestTotalScore = totalScore;
+                        bestMetaScore = metaScore;
                         bestCandidate = cand;
                     }
                 }
             }
 
-            if (bestCandidate) return bestCandidate;
+            if (bestCandidate) {
+                return { matched: bestCandidate, metaScore: bestMetaScore, totalScore: bestTotalScore };
+            }
         }
 
         var dp = [];
@@ -305,9 +407,7 @@
             for (j = i; j <= N; j++) {
                 var famJ = streamFams[j - 1];
                 var cellScore = (weightsMap[famJ] !== undefined) ? weightsMap[famJ] : 0;
-                if (nativeLangs[i - 1] && streamLangs[j - 1]) {
-                    cellScore += (nativeLangs[i - 1] === streamLangs[j - 1]) ? 15 : -10;
-                }
+                cellScore += scoreTrackPair(streamLangs[j - 1], streamChs[j - 1], famJ, nativeMetas[i - 1]);
 
                 var valMatch = dp[i - 1][j - 1] + cellScore;
                 var valSkip = (j > i) ? dp[i][j - 1] : -1e9;
@@ -335,7 +435,55 @@
             }
         }
         matched.reverse();
-        return matched;
+
+        var dpMetaScore = 0;
+        for (i = 0; i < matched.length && i < M; i++) {
+            dpMetaScore += scoreTrackPair(
+                normLang(getTrackLang(matched[i])),
+                parseInt(matched[i] && matched[i].channels, 10) || 0,
+                getCodecFamily(matched[i] && matched[i].codec_name),
+                nativeMetas[i]
+            );
+        }
+        return { matched: matched, metaScore: dpMetaScore, totalScore: dp[M][N] };
+    }
+
+    function matchStreamsToPlayer(streams, nativeTracks, droppableOrder, weightsMap, allowDefaultFirst) {
+        var N = streams ? streams.length : 0;
+        var M = nativeTracks ? nativeTracks.length : 0;
+
+        if (!N) return [];
+
+        var nativeMetas = [];
+        for (var i = 0; i < M; i++) {
+            nativeMetas.push(getNativeMeta(nativeTracks[i]));
+        }
+
+        var resOrig = matchStreamsOrdered(streams, nativeMetas, droppableOrder, weightsMap);
+        var reordered = moveDefaultFirst(streams);
+
+        if (reordered === streams) {
+            return resOrig.matched;
+        }
+
+        if (!M) {
+            return (WEBOS_DEFAULT_FIRST && allowDefaultFirst) ? reordered : resOrig.matched;
+        }
+
+        var resDef = matchStreamsOrdered(reordered, nativeMetas, droppableOrder, weightsMap);
+        var preferDef = Boolean(WEBOS_DEFAULT_FIRST && allowDefaultFirst);
+
+        if (preferDef) {
+            if (resDef.totalScore >= resOrig.totalScore) {
+                return resDef.matched;
+            }
+            return resOrig.matched;
+        }
+
+        if (resDef.metaScore >= resOrig.metaScore + 10) {
+            return resDef.matched;
+        }
+        return resOrig.matched;
     }
 
     function getTorrServerUrl() {
@@ -840,7 +988,7 @@
                 return a.codec_type === 'audio';
             });
 
-            var parse_tracks = matchStreamsToPlayer(raw_tracks, video_tracks, AUDIO_DROPPABLE, AUDIO_WEIGHTS);
+            var parse_tracks = matchStreamsToPlayer(raw_tracks, video_tracks, AUDIO_DROPPABLE, AUDIO_WEIGHTS, true);
 
             log('set tracks:', video_tracks.length, 'raw:', raw_tracks.length, 'matched:', parse_tracks.map(function (t) {
                 return (t.codec_name || '?') + ':' + (getTrackLang(t) || '-');
@@ -927,7 +1075,7 @@
 
             maybeUpgradeProbeForSubs(raw_subs, video_subs.length);
 
-            var parse_subs = matchStreamsToPlayer(raw_subs, video_subs, SUB_DROPPABLE, SUB_WEIGHTS);
+            var parse_subs = matchStreamsToPlayer(raw_subs, video_subs, SUB_DROPPABLE, SUB_WEIGHTS, false);
 
             log('set subs:', video_subs.length, 'raw:', raw_subs.length, 'matched:', parse_subs.length);
 
@@ -995,7 +1143,7 @@
                 return a.codec_type === 'audio';
             });
 
-            var parse_tracks = matchStreamsToPlayer(raw_tracks, video_tracks, AUDIO_DROPPABLE, AUDIO_WEIGHTS);
+            var parse_tracks = matchStreamsToPlayer(raw_tracks, video_tracks, AUDIO_DROPPABLE, AUDIO_WEIGHTS, true);
 
             log('webos tracks:', video_tracks.length, 'raw:', raw_tracks.length, 'matched:', parse_tracks.map(function (t) {
                 return (t.codec_name || '?') + ':' + (getTrackLang(t) || '-');
@@ -1032,7 +1180,7 @@
 
             maybeUpgradeProbeForSubs(raw_subs, nativeSubsOnly.length);
 
-            var parse_subs = matchStreamsToPlayer(raw_subs, nativeSubsOnly, SUB_DROPPABLE, SUB_WEIGHTS);
+            var parse_subs = matchStreamsToPlayer(raw_subs, nativeSubsOnly, SUB_DROPPABLE, SUB_WEIGHTS, false);
 
             log('webos subs:', video_subs.length, 'offset:', offset, 'raw:', raw_subs.length, 'matched:', parse_subs.length);
 
