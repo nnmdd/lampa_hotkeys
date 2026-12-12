@@ -1,8 +1,8 @@
-// hotkeys_test.js — v2.3.2
+// hotkeys_test.js — v2.3.3
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.3.2';
+    var PLUGIN_VERSION = '2.3.3';
 
     if (window.lampa_hotkeys_loaded) return;
     window.lampa_hotkeys_loaded = PLUGIN_VERSION;
@@ -100,7 +100,11 @@
         if (!enabled || !enabled.name) return true;
         return enabled.name === 'player' ||
                enabled.name === 'player_panel' ||
-               enabled.name === 'player_footer';
+               enabled.name === 'player_rewind' ||
+               enabled.name === 'player_footer' ||
+               enabled.name === 'player_skip' ||
+               enabled.name === 'player_tv' ||
+               enabled.name === 'player-loading';
     }
 
     function triggerPanelButton(selector) {
@@ -359,7 +363,7 @@
         clearSwitchTimer();
         speedAppliedVideo = null;
 
-        document.removeEventListener('keydown', listenHotkeys, true);
+        window.removeEventListener('keydown', listenHotkeys, true);
         if (Lampa.PlayerPanel && Lampa.PlayerPanel.listener) {
             Lampa.PlayerPanel.listener.remove('size', onPanelSizeChange);
             Lampa.PlayerPanel.listener.remove('speed', onPanelSpeedChange);
@@ -402,8 +406,8 @@
             Lampa.PlayerVideo.listener.follow('ended', onVideoEnded);
         }
 
-        document.removeEventListener('keydown', listenHotkeys, true);
-        document.addEventListener('keydown', listenHotkeys, true);
+        window.removeEventListener('keydown', listenHotkeys, true);
+        window.addEventListener('keydown', listenHotkeys, true);
         Lampa.Player.listener.remove('destroy', listenDestroy);
         Lampa.Player.listener.follow('destroy', listenDestroy);
 
