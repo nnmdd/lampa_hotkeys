@@ -1,10 +1,10 @@
-// continue_source.js — v1.0.0
+// continue_source.js — v1.0.1
 // Opens the last used source (last torrent file list or last online plugin)
 // when pressing "Continue" in the "Watch history by days" side panel.
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '1.0.0';
+    var PLUGIN_VERSION = '1.0.1';
     var STORAGE_KEY = 'continue_last_source_v1';
     var MAX_ITEMS = 300;
 
@@ -251,6 +251,62 @@
         }
     }
 
+    function compactFfprobe(raw) {
+        if (!raw) return null;
+        var streams = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.streams) ? raw.streams : null);
+        if (!streams || !streams.length) return null;
+
+        var out = [];
+        var maxStreams = Math.min(streams.length, 60);
+        for (var i = 0; i < maxStreams; i++) {
+            var s = streams[i];
+            if (!s || typeof s !== 'object') continue;
+            var item = {};
+            if (s.codec_type) item.codec_type = s.codec_type;
+            if (s.codec_name) item.codec_name = s.codec_name;
+            if (s.profile) item.profile = s.profile;
+            if (s.channels) item.channels = s.channels;
+            if (s.channel_layout) item.channel_layout = s.channel_layout;
+            if (s.width) item.width = s.width;
+            if (s.height) item.height = s.height;
+            if (s.bit_rate) item.bit_rate = s.bit_rate;
+            if (s.duration) item.duration = s.duration;
+            if (s.is_avc) item.is_avc = s.is_avc;
+
+            if (s.tags && typeof s.tags === 'object') {
+                var tags = {};
+                var tagKeys = ['language', 'LANGUAGE', 'title', 'TITLE', 'name', 'NAME', 'handler_name', 'DURATION', 'BPS'];
+                var hasTag = false;
+                for (var t = 0; t < tagKeys.length; t++) {
+                    var tk = tagKeys[t];
+                    if (s.tags[tk] !== undefined && s.tags[tk] !== null && s.tags[tk] !== '') {
+                        tags[tk] = s.tags[tk];
+                        hasTag = true;
+                    }
+                }
+                if (hasTag) item.tags = tags;
+            }
+
+            if (s.disposition && typeof s.disposition === 'object') {
+                var disp = {};
+                var dispKeys = ['default', 'forced', 'hearing_impaired', 'comment'];
+                var hasDisp = false;
+                for (var d = 0; d < dispKeys.length; d++) {
+                    var dk = dispKeys[d];
+                    if (s.disposition[dk]) {
+                        disp[dk] = s.disposition[dk];
+                        hasDisp = true;
+                    }
+                }
+                if (hasDisp) item.disposition = disp;
+            }
+
+            out.push(item);
+        }
+
+        return out.length ? out : null;
+    }
+
     function hookTorrent() {
         if (!Lampa.Torrent) return;
 
@@ -260,15 +316,20 @@
                 try {
                     var targetMovie = (movie && movie.id) ? movie : getActiveMovie();
                     if (targetMovie && targetMovie.id && element && (element.MagnetUri || element.Link)) {
+                        var torrentData = {
+                            title: element.title || '',
+                            MagnetUri: element.MagnetUri || '',
+                            Link: element.Link || '',
+                            poster: element.poster || ''
+                        };
+                        var compactProbe = compactFfprobe(element.ffprobe);
+                        if (compactProbe) {
+                            torrentData.ffprobe = compactProbe;
+                        }
                         saveRecord(targetMovie, {
                             type: 'torrent',
                             label: element.title || 'Torrent',
-                            torrent: {
-                                title: element.title || '',
-                                MagnetUri: element.MagnetUri || '',
-                                Link: element.Link || '',
-                                poster: element.poster || ''
-                            },
+                            torrent: torrentData,
                             movie: pickMovieMeta(targetMovie)
                         });
                     }
@@ -323,8 +384,12 @@
                 if (!movie || !movie.id) return;
 
                 var existing = getRecord(movie);
+                var playerProbe = compactFfprobe(data.ffprobe);
                 if (existing && existing.type === 'torrent') {
                     existing.hash = data.torrent_hash;
+                    if (playerProbe && existing.torrent && !existing.torrent.ffprobe) {
+                        existing.torrent.ffprobe = playerProbe;
+                    }
                     if (!existing.movie) existing.movie = pickMovieMeta(movie);
                     saveRecord(movie, existing);
                 } else {
@@ -377,12 +442,16 @@
         if (rec.type === 'torrent') {
             if (rec.torrent && (rec.torrent.MagnetUri || rec.torrent.Link) && Lampa.Torrent && Lampa.Torrent.start) {
                 console.log('[ContinueSource] Opening last torrent via Torrent.start:', rec.torrent.title || rec.label);
-                Lampa.Torrent.start({
+                var startObj = {
                     title: rec.torrent.title || mergedMovie.title || mergedMovie.name || '',
                     MagnetUri: rec.torrent.MagnetUri || '',
                     Link: rec.torrent.Link || '',
                     poster: rec.torrent.poster || ''
-                }, mergedMovie);
+                };
+                if (rec.torrent.ffprobe) {
+                    startObj.ffprobe = rec.torrent.ffprobe;
+                }
+                Lampa.Torrent.start(startObj, mergedMovie);
                 return true;
             }
             if (rec.hash && Lampa.Torrent && Lampa.Torrent.open) {

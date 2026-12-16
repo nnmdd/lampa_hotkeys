@@ -1,8 +1,8 @@
-// tracks_local.js — v2.5.3
+// tracks_local.js — v2.5.4
 (function () {
     'use strict';
 
-    var PLUGIN_VERSION = '2.5.3';
+    var PLUGIN_VERSION = '2.5.4';
 
     if (window.lampa_tracks_local_loaded) return;
     window.lampa_tracks_local_loaded = PLUGIN_VERSION;
@@ -12,7 +12,7 @@
     var first_render_item = null;
     var active_metainfo_abort = null;
     var ffprobe_cache = {};
-    var ffprobe_inflight = {};
+    var ffp_unavailable_hosts = {};
 
     function log() {
         var args = Array.prototype.slice.call(arguments);
@@ -707,117 +707,43 @@
             return function () { clearTimeout(cachedTimer); };
         }
 
-        function attachWaiter(entry) {
-            var waiter = {
-                onSuccess: callback,
-                onError: onError,
-                cancelled: false
-            };
-            entry.waiters.push(waiter);
-            if (entry.graceTimer) {
-                clearTimeout(entry.graceTimer);
-                entry.graceTimer = null;
-            }
-            return function () {
-                waiter.cancelled = true;
-                var hasActive = false;
-                for (var w = 0; w < entry.waiters.length; w++) {
-                    if (!entry.waiters[w].cancelled) {
-                        hasActive = true;
-                        break;
-                    }
-                }
-                if (!hasActive && !entry.finished && !entry.graceTimer) {
-                    // Grace period so launching a file right after opening the list reuses the same /ffp/ request
-                    entry.graceTimer = setTimeout(function () {
-                        entry.graceTimer = null;
-                        if (entry.finished) return;
-                        var stillActive = false;
-                        for (var k = 0; k < entry.waiters.length; k++) {
-                            if (!entry.waiters[k].cancelled) {
-                                stillActive = true;
-                                break;
-                            }
-                        }
-                        if (!stillActive) {
-                            entry.finished = true;
-                            if (ffprobe_inflight[cacheKey] === entry) {
-                                delete ffprobe_inflight[cacheKey];
-                            }
-                            if (entry.abortNet) {
-                                try { entry.abortNet(); } catch (e) {}
-                            }
-                        }
-                    }, 2000);
-                }
-            };
-        }
-
-        if (!options.forceServer && ffprobe_inflight[cacheKey] && !ffprobe_inflight[cacheKey].finished) {
-            log('Reusing in-flight TorrServer ffprobe:', cacheKey);
-            return attachWaiter(ffprobe_inflight[cacheKey]);
+        if (ffp_unavailable_hosts[info.baseUrl]) {
+            if (onError) onError('ffp_unavailable');
+            return function () {};
         }
 
         var ffpUrl = info.baseUrl + '/ffp/' + encodeURIComponent(info.hash) + '/' + info.id;
         log('Requesting TorrServer ffprobe:', ffpUrl);
 
-        var entry = {
-            waiters: [],
-            finished: false,
-            graceTimer: null,
-            abortNet: null
-        };
-        ffprobe_inflight[cacheKey] = entry;
-
-        var cancelWaiter = attachWaiter(entry);
-
-        entry.abortNet = fetchJson(ffpUrl, 60000, function (json) {
-            if (entry.finished) return;
-            entry.finished = true;
-            if (entry.graceTimer) {
-                clearTimeout(entry.graceTimer);
-                entry.graceTimer = null;
-            }
-            if (ffprobe_inflight[cacheKey] === entry) {
-                delete ffprobe_inflight[cacheKey];
-            }
-
+        var aborted = false;
+        var currentAbort = fetchJson(ffpUrl, 60000, function (json) {
+            if (aborted) return;
             var normalized = normalizeFfprobePayload(json);
             if (normalized) {
                 ffprobe_cache[cacheKey] = normalized;
-                for (var i = 0; i < entry.waiters.length; i++) {
-                    if (!entry.waiters[i].cancelled && entry.waiters[i].onSuccess) {
-                        entry.waiters[i].onSuccess(normalized);
-                    }
-                }
+                callback(normalized);
             } else {
                 warn('Empty/invalid /ffp/ payload from:', ffpUrl);
-                for (var j = 0; j < entry.waiters.length; j++) {
-                    if (!entry.waiters[j].cancelled && entry.waiters[j].onError) {
-                        entry.waiters[j].onError();
-                    }
-                }
+                if (onError) onError('empty_payload');
             }
         }, function (reason) {
-            if (entry.finished) return;
-            entry.finished = true;
-            if (entry.graceTimer) {
-                clearTimeout(entry.graceTimer);
-                entry.graceTimer = null;
+            if (aborted) return;
+            var reasonStr = String(reason || '');
+            if (reasonStr === 'http_404' || (reason && reason.status === 404)) {
+                ffp_unavailable_hosts[info.baseUrl] = true;
+                warn('TorrServer /ffp/ returned 404 (ffprobe missing), disabling /ffp/ for:', info.baseUrl);
+            } else {
+                warn('TorrServer /ffp/ failed (' + reasonStr + '):', ffpUrl);
             }
-            if (ffprobe_inflight[cacheKey] === entry) {
-                delete ffprobe_inflight[cacheKey];
-            }
-
-            warn('TorrServer /ffp/ failed (' + reason + '):', ffpUrl);
-            for (var i = 0; i < entry.waiters.length; i++) {
-                if (!entry.waiters[i].cancelled && entry.waiters[i].onError) {
-                    entry.waiters[i].onError();
-                }
-            }
+            if (onError) onError(reasonStr);
         });
 
-        return cancelWaiter;
+        return function () {
+            aborted = true;
+            if (currentAbort) {
+                try { currentAbort(); } catch (e) {}
+            }
+        };
     }
 
     function getWebosSubsOffset(video_subs, raw_subs) {
@@ -856,7 +782,7 @@
         var probeInFlight = false;
         var probeRetryTimer = null;
         var probeAttempts = 0;
-        var MAX_PROBE_ATTEMPTS = 6;
+        var MAX_PROBE_ATTEMPTS = 2;
         var serverProbeTried = false;
         var hasExternalSubs = false;
 
@@ -1290,11 +1216,12 @@
                     applyAll();
                     scheduleTrackSync();
                 }
-            }, function () {
+            }, function (reason) {
                 probeInFlight = false;
                 if (!inited || inited_parse) return;
+                if (reason === 'ffp_unavailable' || reason === 'http_404') return;
                 if (probeAttempts < MAX_PROBE_ATTEMPTS) {
-                    var delay = Math.min(10000, 2000 + probeAttempts * 1500);
+                    var delay = 3000;
                     log('Retrying ffprobe in ' + delay + 'ms (attempt ' + (probeAttempts + 1) + '/' + MAX_PROBE_ATTEMPTS + ')');
                     clearProbeRetryTimer();
                     probeRetryTimer = setTimeout(function () {
@@ -1310,22 +1237,9 @@
         function onVideoReady() {
             if (!inited) return;
             bindNativeTrackListeners();
-
-            if (!inited_parse) {
-                if (!probeInFlight) {
-                    clearProbeRetryTimer();
-                    if (probeAttempts >= MAX_PROBE_ATTEMPTS) {
-                        probeAttempts = MAX_PROBE_ATTEMPTS - 1;
-                    }
-                    log('Video started without ffprobe yet, retrying now');
-                    requestProbe(false);
-                }
-                return;
+            if (inited_parse) {
+                applyAll();
             }
-
-            retryCount = 0;
-            applyAll();
-            scheduleTrackSync();
         }
 
         function listenWebosSubs(_data) {
@@ -1375,7 +1289,6 @@
             Lampa.PlayerVideo.listener.remove('webos_tracks', listenWebosTracks);
             Lampa.PlayerVideo.listener.remove('canplay', onVideoReady);
             Lampa.PlayerVideo.listener.remove('loadeddata', onVideoReady);
-            Lampa.PlayerVideo.listener.remove('play', onVideoReady);
         }
 
         Lampa.Player.listener.follow('destroy', listenDestroy);
@@ -1385,7 +1298,6 @@
         Lampa.PlayerVideo.listener.follow('webos_tracks', listenWebosTracks);
         Lampa.PlayerVideo.listener.follow('canplay', onVideoReady);
         Lampa.PlayerVideo.listener.follow('loadeddata', onVideoReady);
-        Lampa.PlayerVideo.listener.follow('play', onVideoReady);
         listenStart();
     }
 
