@@ -493,6 +493,16 @@
                     try { if (window.lampa_settings.dcma !== false) window.lampa_settings.dcma = false; } catch (er) {}
                 }, 5000);
             }
+            try {
+                Object.defineProperty(s, 'lgbt', {
+                    get: function () { return false; },
+                    set: function () {},
+                    configurable: true,
+                    enumerable: true
+                });
+            } catch (e) {
+                s.lgbt = false;
+            }
             lockedSettings = s;
         } catch (e) {}
     }
