@@ -27,10 +27,11 @@
     var ID_SUBS = ['credits', 'aggregate_credits', 'videos', 'images', 'external_ids', 'keywords', 'release_dates',
         'content_ratings', 'alternative_titles', 'translations', 'reviews', 'lists', 'watch', 'screened_theatrically'];
     var TMDB_DIRECT = 'https://api.themoviedb.org/3/';
+    var TMDB_IMG_DIRECT = 'https://image.tmdb.org/';
     var DEFAULT_PROXY = 'https://cdn2.grusoft.ru';
     var FALLBACK_TMDB_KEY = '4ef0d7355d9ffb5151e987764708ce96';
 
-    var installed = { listeners: false, parse: false, utils: false };
+    var installed = { listeners: false, parse: false, utils: false, tmdbProxy: false };
     var lockedSettings = null;
     var failedAt = {};
 
@@ -100,21 +101,38 @@
         return 'ru';
     }
 
-    function customTmdbProxyBase() {
+    function customProxyHost(fieldName) {
         try {
             var S = window.Lampa && window.Lampa.Storage;
             if (!S || typeof S.field !== 'function') return '';
-            var raw = String(S.field('tmdb_proxy_api') || '').replace(/^\s+|\s+$/g, '');
+            var raw = String(S.field(fieldName) || '').replace(/^\s+|\s+$/g, '');
             if (!raw) return '';
             if (!/^https?:\/\//i.test(raw)) raw = 'https://' + raw;
             raw = raw.replace(/\/+$/, '');
             var h = hostOf(raw);
-            // Прокси CUB (apitmdb.* / tmdb.*) сами возвращают blocked:true — не используем их для обхода
-            if (/^(api)?tmdb\./i.test(h)) return '';
-            return raw + '/' + TMDB_DIRECT;
+            // Прокси CUB (apitmdb.* / tmdb.* / imagetmdb.*) не используем для обхода
+            if (/^(api|image)?tmdb\./i.test(h)) return '';
+            return raw;
         } catch (e) {
             return '';
         }
+    }
+
+    function customTmdbProxyBase() {
+        var host = customProxyHost('tmdb_proxy_api');
+        return host ? host + '/' + TMDB_DIRECT : '';
+    }
+
+    function effectiveProxyHost(fieldName) {
+        return customProxyHost(fieldName) || (DEFAULT_PROXY ? DEFAULT_PROXY.replace(/\/+$/, '') : '');
+    }
+
+    function isProxyEnabled() {
+        try {
+            var S = window.Lampa && window.Lampa.Storage;
+            if (S && typeof S.field === 'function') return !!S.field('proxy_tmdb');
+        } catch (e) {}
+        return true;
     }
 
     function imageLangs(lang) {
@@ -536,9 +554,48 @@
         return src.parseCountries === wrapped;
     }
 
+    function patchTmdbProxy() {
+        var L = window.Lampa;
+        var T = L && L.TMDB;
+        if (!T || typeof T.api !== 'function' || typeof T.image !== 'function') return false;
+
+        if (!T.api[MARK]) {
+            var apiFn = function (url) {
+                var clean = String(url || '').replace(/^\/+/, '');
+                var base = TMDB_DIRECT + clean;
+                if (isProxyEnabled()) {
+                    var proxy = effectiveProxyHost('tmdb_proxy_api');
+                    if (proxy) return proxy + '/' + base;
+                }
+                return base;
+            };
+            apiFn[MARK] = true;
+            try { T.api = apiFn; } catch (e) { return false; }
+        }
+
+        if (!T.image[MARK]) {
+            var imgFn = function (url) {
+                var clean = String(url || '').replace(/^\/+/, '');
+                var base = TMDB_IMG_DIRECT + clean;
+                if (isProxyEnabled()) {
+                    var proxy = effectiveProxyHost('tmdb_proxy_image');
+                    if (proxy) return proxy + '/' + base;
+                }
+                return base;
+            };
+            imgFn[MARK] = true;
+            try { T.image = imgFn; } catch (e) { return false; }
+        }
+
+        return !!(T.api[MARK] && T.image[MARK]);
+    }
+
     function onApp(e) {
         try {
-            if (e && e.type === 'ready') installAll();
+            if (e && e.type === 'ready') {
+                installed.tmdbProxy = false;
+                installAll();
+            }
         } catch (err) {}
     }
 
@@ -566,7 +623,11 @@
             try { installed.parse = patchParseCountries(); } catch (e) {}
         }
 
-        return installed.listeners && installed.utils && installed.parse;
+        if (!installed.tmdbProxy || !(L.TMDB && L.TMDB.api && L.TMDB.api[MARK])) {
+            try { installed.tmdbProxy = patchTmdbProxy(); } catch (e) {}
+        }
+
+        return installed.listeners && installed.utils && installed.parse && installed.tmdbProxy;
     }
 
     var pollDelay = 50;
