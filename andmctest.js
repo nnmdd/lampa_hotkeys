@@ -27,6 +27,7 @@
     var ID_SUBS = ['credits', 'aggregate_credits', 'videos', 'images', 'external_ids', 'keywords', 'release_dates',
         'content_ratings', 'alternative_titles', 'translations', 'reviews', 'lists', 'watch', 'screened_theatrically'];
     var TMDB_DIRECT = 'https://api.themoviedb.org/3/';
+    var DEFAULT_PROXY = 'https://cdn2.grusoft.ru';
     var FALLBACK_TMDB_KEY = '4ef0d7355d9ffb5151e987764708ce96';
 
     var installed = { listeners: false, parse: false, utils: false };
@@ -183,6 +184,13 @@
         var customBase = customTmdbProxyBase();
         if (customBase && hostOf(customBase) !== origHost) {
             urls.push(customBase + tail);
+        }
+
+        if (DEFAULT_PROXY) {
+            var defBase = DEFAULT_PROXY.replace(/\/+$/, '') + '/' + TMDB_DIRECT;
+            if (hostOf(defBase) !== origHost && urls.indexOf(defBase + tail) < 0) {
+                urls.push(defBase + tail);
+            }
         }
 
         urls.push(TMDB_DIRECT + tail);
