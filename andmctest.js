@@ -1,58 +1,36 @@
 /*
- * Anti DMCA для Lampa.
+ * Anti DMCA для Lampa (ES5).
  *
- * 1. Выключает клиентский список блокировки Lampa (lampa_settings.dcma, disable_features.dmca, Utils.dcma).
- * 2. Карточка фильма/сериала (путь /3/movie/<id>, /3/tv/<id> на любом хосте: tmdb.<cub>, apitmdb.<cub>,
- *    наш прокси) с непригодным ответом перезапрашивается один раз через TMDB-прокси нашего сервера.
- *    Непригодный ответ: заглушка CUB {"blocked":true}, ответ без числового id или без названия, ответ
- *    с status_code, отравленный кэш {"blocked":false} от старой версии плагина, пустая карточка нашего
- *    прокси (id:0) при сбое апстрима. Не вышло — Lampa получает исходный ответ с blocked=true и
- *    показывает свой экран «контент заблокирован» (никогда не пустую карточку).
- * 3. Заглушка на подресурсах карточки (credits, season/N, ...) тоже перезапрашивается; ответ прокси
- *    принимается, только если он про тот же тайтл/сезон. Не вышло — ответ отдаётся как есть.
- * 4. Страховка отрисовки: TMDB.parseCountries всегда возвращает массив, у карточки массивы на месте.
- *
- * Только ES5: файл грузится и на старых webOS/Tizen/Android TV WebView.
- * Плагин никогда не бросает исключения в request(): каждый обработчик в try/catch.
+ * 1. Отключает клиентский DMCA-список Lampa (lampa_settings.dcma, disable_features.dmca, Utils.dcma).
+ * 2. Снимает клиентскую блокировку по флагу lgbt и blocked в карточках и списках.
+ * 3. Если CUB (tmdb.<cub>) или встроенный TMDB-прокси Лампы (apitmdb.<cub>) вернул заглушку
+ *    {"blocked":true} (или битый ответ) для карточки /3/movie/<id>, /3/tv/<id> или подресурсов
+ *    (credits, season/N, ...), перезапрашивает данные через пользовательский tmdb_proxy_api
+ *    (если задан в настройках Lampa) или напрямую с api.themoviedb.org/3/.
+ * 4. Страхует отрисовку карточки (parseCountries, обязательные массивы).
  */
 (function () {
     'use strict';
 
     if (window.__lampac_anti_dmca_v2) return;
     window.__lampac_anti_dmca_v2 = true;
-    // старая версия плагина, если подгрузится после этой, сразу выйдет
     window.__lampac_anti_dmca = true;
 
     var LOG_PREFIX = '[anti-dmca]';
-    // таймаут перезапроса; поверх него страховочный таймер +1 с
     var REFETCH_TIMEOUT = 8000;
-    // неудача, которая заняла столько или больше (или таймаут), запоминается по method/id на FAIL_TTL:
-    // запрос описания на en, сезона и т.п. для того же тайтла не ждут прокси второй раз
     var SLOW_FAIL_MS = 3000;
     var FAIL_TTL = 120000;
     var MARK = '__antiDmca';
-    // тот же набор, что Lampa запрашивает для карточки в источнике TMDB
     var DEFAULT_APPEND = 'content_ratings,release_dates,external_ids,keywords,alternative_titles,images';
-    // параметры CUB/чужих прокси, которые не нужно нести на наш сервер
     var STRIP_PARAMS = ['email', 'account_email', 'uid', 'token'];
-    // Сверяется только путь (до '?' и '#').
-    // m[1] = movie|tv, m[2] = id, m[3] = подресурс ('/credits', '/season/1') или пусто для самой карточки
     var TMDB_PATH_RE = /\/3\/(movie|tv)\/(\d+)(\/[^?#]*)?$/;
-    // подресурсы, в ответе которых id совпадает с id фильма/сериала
     var ID_SUBS = ['credits', 'aggregate_credits', 'videos', 'images', 'external_ids', 'keywords', 'release_dates',
         'content_ratings', 'alternative_titles', 'translations', 'reviews', 'lists', 'watch', 'screened_theatrically'];
     var TMDB_DIRECT = 'https://api.themoviedb.org/3/';
-
-    // Сервер при отдаче файла подставляет сюда свой адрес (схема://хост, без слэша на конце).
-    var SERVER_ORIGIN = 'https://beta.l-vid.online';
-    // Адрес, с которого браузер реально загрузил этот файл; вычисляется только сейчас,
-    // пока document.currentScript указывает на нас.
-    var SCRIPT_ORIGIN = scriptOrigin();
-    var BASE = resolveBase();
+    var FALLBACK_TMDB_KEY = '4ef0d7355d9ffb5151e987764708ce96';
 
     var installed = { listeners: false, parse: false, utils: false };
     var lockedSettings = null;
-    // 'movie/123' -> время медленной неудачи перезапроса
     var failedAt = {};
 
     // ── утилиты ─────────────────────────────────────────────
@@ -88,7 +66,6 @@
         return !!(d.title || d.name || d.original_title || d.original_name);
     }
 
-    // заглушка без содержимого: {"blocked":true} от CUB или {"blocked":false} из кэша старой версии
     function isBlockedStub(d) {
         if (d.blocked === true) return true;
         if (d.blocked !== false) return false;
@@ -102,57 +79,15 @@
         return String(u || '').replace(/^[a-z]+:\/\//i, '').toLowerCase().split(/[\/?#]/)[0];
     }
 
-    function originOf(src) {
-        var m = /^(https?:)?\/\/([^\/?#]+)/i.exec(src || '');
-        if (!m) return '';
-        var proto = m[1];
-        if (!proto) proto = pageIsHttps() ? 'https:' : 'http:';
-        return proto.toLowerCase() + '//' + m[2];
-    }
-
-    function pageIsHttps() {
-        try {
-            return !!(window.location && window.location.protocol === 'https:');
-        } catch (e) {
-            return false;
-        }
-    }
-
-    function scriptOrigin() {
-        try {
-            var cs = document.currentScript;
-            if (cs && cs.src && cs.src.indexOf('anti-dmca') >= 0) return originOf(cs.src);
-            var list = document.getElementsByTagName('script');
-            for (var i = list.length - 1; i >= 0; i--) {
-                var src = list[i].src || '';
-                if (src.indexOf('anti-dmca') >= 0) return originOf(src);
-            }
-        } catch (e) {}
-        return '';
-    }
-
-    // Куда перезапрашивать: наш прокси /tmdb/api/3/, в крайнем случае TMDB напрямую.
-    function resolveBase() {
-        var origin = '';
-        var server = SERVER_ORIGIN;
-        // подстановки не было — строка так и начинается с фигурной скобки
-        if (server && server.charAt(0) !== '{' && /^https?:\/\/[^\/?#]+/i.test(server)) origin = server.replace(/\/+$/, '');
-        if (SCRIPT_ORIGIN) {
-            if (!origin) origin = SCRIPT_ORIGIN;
-            // тот же хост: берём схему, по которой файл реально загрузился (за обратным прокси может разойтись)
-            else if (hostOf(origin) === hostOf(SCRIPT_ORIGIN)) origin = SCRIPT_ORIGIN;
-            // со страницы https запрос на http заблокирует браузер (mixed content), а хост скрипта доступен
-            else if (pageIsHttps() && /^http:/i.test(origin) && /^https:/i.test(SCRIPT_ORIGIN)) origin = SCRIPT_ORIGIN;
-        }
-        return origin ? origin + '/tmdb/api/3/' : TMDB_DIRECT;
-    }
-
     function tmdbKey() {
         try {
             var T = window.Lampa && window.Lampa.TMDB;
-            if (T && typeof T.key === 'function') return String(T.key() || '');
+            if (T && typeof T.key === 'function') {
+                var k = String(T.key() || '');
+                if (k) return k;
+            }
         } catch (e) {}
-        return '';
+        return FALLBACK_TMDB_KEY;
     }
 
     function tmdbLang() {
@@ -162,6 +97,23 @@
             if (v) return String(v);
         } catch (e) {}
         return 'ru';
+    }
+
+    function customTmdbProxyBase() {
+        try {
+            var S = window.Lampa && window.Lampa.Storage;
+            if (!S || typeof S.field !== 'function') return '';
+            var raw = String(S.field('tmdb_proxy_api') || '').replace(/^\s+|\s+$/g, '');
+            if (!raw) return '';
+            if (!/^https?:\/\//i.test(raw)) raw = 'https://' + raw;
+            raw = raw.replace(/\/+$/, '');
+            var h = hostOf(raw);
+            // Прокси CUB (apitmdb.* / tmdb.*) сами возвращают blocked:true — не используем их для обхода
+            if (/^(api)?tmdb\./i.test(h)) return '';
+            return raw + '/' + TMDB_DIRECT;
+        } catch (e) {
+            return '';
+        }
     }
 
     function imageLangs(lang) {
@@ -196,8 +148,7 @@
         return { url: url, method: m[1], id: m[2], sub: sub, detail: !sub, query: query };
     }
 
-    // Тот же путь и запрос, но через наш прокси. Ключ, язык, append_to_response берём из исходного адреса.
-    function buildRefetchUrl(info) {
+    function buildQuery(info) {
         var parts = info.query ? info.query.split('&') : [];
         var out = [];
         var seen = {};
@@ -221,7 +172,21 @@
                 if (!has('include_image_language')) out.push('include_image_language=' + imageLangs(lang));
             }
         }
-        return BASE + info.method + '/' + info.id + info.sub + (out.length ? '?' + out.join('&') : '');
+        return out.length ? '?' + out.join('&') : '';
+    }
+
+    function buildRefetchUrls(info) {
+        var tail = info.method + '/' + info.id + info.sub + buildQuery(info);
+        var urls = [];
+        var origHost = hostOf(info.url);
+
+        var customBase = customTmdbProxyBase();
+        if (customBase && hostOf(customBase) !== origHost) {
+            urls.push(customBase + tail);
+        }
+
+        urls.push(TMDB_DIRECT + tail);
+        return urls;
     }
 
     function isTmdbApiPath(url) {
@@ -232,7 +197,6 @@
 
     // ── проверка и нормализация данных ──────────────────────
 
-    // Карточку можно рисовать: не заблокирована, без ошибки TMDB, есть числовой id и название.
     function isUsableDetail(data) {
         return data.blocked !== true && !hasStatusCode(data) && isNumericId(data.id) && hasTitle(data);
     }
@@ -241,25 +205,22 @@
         if (!isPlainObject(json) || json.blocked === true || hasStatusCode(json)) return false;
         if (info.detail) return isUsableDetail(json) && String(json.id) === info.id;
 
-        // info.sub = '/credits' -> ['', 'credits']; '/season/2' -> ['', 'season', '2']
         var seg = info.sub.split('/');
         if (seg[1] === 'season') {
-            // у сезона свой id, сверяем номер и наличие серий
             if (seg.length === 3) {
                 return isArray(json.episodes) &&
                     (json.season_number === undefined || json.season_number === null || String(json.season_number) === seg[2]);
             }
-            // серия и прочее внутри сезона: у ответа свой числовой id
             return isNumericId(json.id);
         }
         if (ID_SUBS.indexOf(seg[1]) >= 0) return String(json.id) === info.id;
-        // прочее (recommendations, similar, ...): либо тот же id, либо список
         return json.id !== undefined ? String(json.id) === info.id : isArray(json.results);
     }
 
-    // Только сама карточка (числовой id, адрес карточки); элементы списков не трогаем.
     function normalizeCard(card, method) {
         if (!isPlainObject(card) || !isNumericId(card.id) || card.blocked === true) return;
+        if (card.blocked !== undefined) delete card.blocked;
+        if (card.lgbt !== undefined) delete card.lgbt;
         if (!isArray(card.production_countries)) card.production_countries = [];
         if (!isArray(card.production_companies)) card.production_companies = [];
         if (!isArray(card.genres)) card.genres = [];
@@ -267,6 +228,15 @@
             var t = card.original_title || card.original_name || '';
             if (method === 'tv') card.name = t;
             else card.title = t;
+        }
+    }
+
+    function cleanListItems(results) {
+        for (var i = 0; i < results.length; i++) {
+            var item = results[i];
+            if (!isPlainObject(item)) continue;
+            if (item.blocked) delete item.blocked;
+            if (item.lgbt) delete item.lgbt;
         }
     }
 
@@ -280,7 +250,6 @@
 
     // ── сеть ────────────────────────────────────────────────
 
-    // ok/fail вызываются ровно один раз и не позже timeout + 1 с.
     function fetchJson(url, timeout, ok, fail) {
         var finished = false;
         var xhr = null;
@@ -295,14 +264,12 @@
                 else ok(json);
             } catch (e) {
                 log('callback error: ' + (e && e.message));
-                // ok упал на полпути: всё равно отдаём ответ (fail сам отдаёт ровно один раз)
                 if (!err) {
                     try { fail('exception'); } catch (e2) {}
                 }
             }
         }
 
-        // страховка поверх таймаута транспорта
         timer = setTimeout(function () {
             finish(null, 'timeout');
             try { if (xhr && xhr.abort) xhr.abort(); } catch (e) {}
@@ -347,7 +314,6 @@
         }
     }
 
-    // Запасная доставка, если abort() не вернул функцию: повторяем то, что делает sendSecuses (без кэша).
     function manualSender(params) {
         return function (payload) {
             var p = params || {};
@@ -366,16 +332,10 @@
 
     // ── обработчики событий запроса ─────────────────────────
 
-    // Непригодный ответ: прерываем выдачу, перезапрашиваем через наш прокси (всегда один раз, даже если
-    // исходный запрос шёл туда же: это обычный GET мимо кэша Lampa, пустую заглушку сервер не кэширует).
-    // При любой неудаче отдаём исходный ответ: у карточки с blocked=true (родной экран блокировки Lampa),
-    // у подресурса как есть.
     function replaceOrBlock(e, data, info) {
         var key = info.method + '/' + info.id;
         var label = key + info.sub;
 
-        // Нативный запрос Android (android_go) не даёт abort; недавно прокси по этому тайтлу не ответил.
-        // В обоих случаях ответ отдаёт сама Lampa, карточка — с пометкой блокировки.
         if (typeof e.abort !== 'function' || recentlyFailed(key)) {
             if (info.detail) data.blocked = true;
             return;
@@ -385,7 +345,6 @@
         try {
             send = e.abort();
         } catch (err) {
-            // abort не сработал — ответ отдаст сама Lampa
             if (info.detail) data.blocked = true;
             log('abort error for ' + label + ': ' + (err && err.message));
             return;
@@ -395,10 +354,7 @@
             send = manualSender(e.params);
         }
 
-        // после abort() ответ доставляем только мы: всё, что может бросить, — внутри try с fallback
-        var started = now();
         var delivered = false;
-
         function deliver(payload) {
             if (delivered) return;
             delivered = true;
@@ -413,31 +369,48 @@
             if (delivered) return;
             try {
                 if (slow) failedAt[key] = now();
-                log('refetch ' + label + ' failed (' + reason + '), ' + (info.detail ? 'showing blocked' : 'passing original'));
+                log('refetch ' + label + ' failed (' + reason + ')');
                 if (info.detail) data.blocked = true;
             } catch (err) {}
             deliver(data);
         }
 
-        try {
-            var url = buildRefetchUrl(info);
-            started = now();
-            fetchJson(url, REFETCH_TIMEOUT, function (json) {
-                try {
-                    if (!isGoodRefetch(json, info)) return fallback('bad response', false);
-                    if (info.detail) normalizeCard(json, info.method);
-                    delete failedAt[key];
-                    log('refetch ' + label + ' ok via ' + hostOf(BASE));
-                    deliver(json);
-                } catch (err) {
-                    fallback('exception: ' + (err && err.message), false);
-                }
-            }, function (reason) {
-                fallback(reason, reason === 'timeout' || now() - started >= SLOW_FAIL_MS);
-            });
-        } catch (err) {
-            fallback('exception: ' + (err && err.message), false);
+        var urls = buildRefetchUrls(info);
+        var idx = 0;
+        var started = now();
+
+        function tryNext(lastReason) {
+            if (delivered) return;
+            if (idx >= urls.length) {
+                fallback(lastReason || 'no urls', lastReason === 'timeout' || now() - started >= SLOW_FAIL_MS);
+                return;
+            }
+            var url = urls[idx++];
+            var attemptStart = now();
+            try {
+                fetchJson(url, REFETCH_TIMEOUT, function (json) {
+                    try {
+                        if (!isGoodRefetch(json, info)) {
+                            log('refetch ' + label + ' bad response from ' + hostOf(url));
+                            return tryNext('bad response');
+                        }
+                        if (info.detail) normalizeCard(json, info.method);
+                        delete failedAt[key];
+                        log('refetch ' + label + ' ok via ' + hostOf(url));
+                        deliver(json);
+                    } catch (err) {
+                        tryNext('exception: ' + (err && err.message));
+                    }
+                }, function (reason) {
+                    log('refetch ' + label + ' error via ' + hostOf(url) + ': ' + reason + ' (' + (now() - attemptStart) + 'ms)');
+                    tryNext(reason);
+                });
+            } catch (err) {
+                tryNext('exception: ' + (err && err.message));
+            }
         }
+
+        tryNext('');
     }
 
     function handleSecuses(e) {
@@ -453,14 +426,17 @@
             return;
         }
 
-        // подресурс карточки с заглушкой: пробуем наш прокси, иначе ответ как есть
         if (info) {
             if (isBlockedStub(data)) replaceOrBlock(e, data, info);
             return;
         }
 
-        // списки TMDB-API: снимаем blocked только там, где есть что показать; чужие API и остальное не трогаем
-        if (data.blocked === true && isArray(data.results) && data.results.length && isTmdbApiPath(e.params.url)) data.blocked = false;
+        if (isArray(data.results)) {
+            if (data.blocked === true && data.results.length && isTmdbApiPath(e.params.url)) {
+                data.blocked = false;
+            }
+            cleanListItems(data.results);
+        }
     }
 
     function onRequestSecuses(e) {
@@ -471,8 +447,6 @@
         }
     }
 
-    // Обёртка complite только для запросов карточки: нормализуем данные прямо перед отрисовкой.
-    // Повторные попытки (attempts) снова шлют request_before: метка не даёт обернуть дважды.
     function onRequestBefore(e) {
         try {
             var params = e && e.params;
@@ -486,8 +460,6 @@
                 try {
                     if (isPlainObject(data)) {
                         if (isUsableDetail(data)) normalizeCard(data, info.method);
-                        // сюда непригодная карточка доходит, только если наш request_secuses не отработал
-                        // (чужой обработчик бросил раньше): лучше родной экран блокировки, чем падение
                         else data.blocked = true;
                     }
                 } catch (err) {}
@@ -525,7 +497,6 @@
         } catch (e) {}
     }
 
-    // Lampa.Api.sources.tmdb — защищённый геттером объект: правим только его свойство parseCountries.
     function patchParseCountries() {
         var L = window.Lampa;
         var src = L && L.Api && L.Api.sources && L.Api.sources.tmdb;
@@ -580,8 +551,6 @@
         return installed.listeners && installed.utils && installed.parse;
     }
 
-    // Ставимся, как только появится Lampa: без ограничения по времени, с затуханием частоты.
-    // После готовности приложения новых объектов не появится: ещё ~1 мин попыток и событие app:ready.
     var pollDelay = 50;
     var pollsAfterReady = 0;
     function poll() {
